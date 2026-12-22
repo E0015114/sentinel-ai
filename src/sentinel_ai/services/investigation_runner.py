@@ -286,17 +286,24 @@ class InvestigationRunnerService:
                 )
 
             report: FinalInvestigationReport | None = final_state.get("final_report")
+            if report is None:
+                raise SentinelError(
+                    "Investigation workflow ended without producing a FinalInvestigationReport.",
+                    error_code="ERR_MISSING_FINAL_REPORT",
+                    details={"investigation_id": str(record.investigation_id)},
+                )
+
             completed_record = record.model_copy(
                 update={
                     "status": "completed",
-                    "verdict": report.verdict if report else None,
-                    "severity": report.severity if report else None,
-                    "confidence": report.confidence if report else None,
+                    "verdict": report.verdict,
+                    "severity": report.severity,
+                    "confidence": report.confidence,
                     "triage_result": final_state.get("triage_result"),
-                    "ioc_enrichments": list(final_state.get("ioc_enrichments", [])),
-                    "soc_context": final_state.get("soc_context"),
+                    "ioc_enrichments": list(report.ioc_enrichments),
+                    "soc_context": report.soc_context,
                     "threat_analysis": final_state.get("threat_analysis"),
-                    "remediation_plan": final_state.get("remediation_plan"),
+                    "remediation_plan": report.remediation_plan,
                     "final_report": report,
                     "budget_usage": final_state.get("budget_usage", BudgetUsage()),
                     "warnings": list(final_state.get("warnings", [])),

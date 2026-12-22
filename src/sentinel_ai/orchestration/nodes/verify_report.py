@@ -29,8 +29,8 @@ from sentinel_ai.security.sigma_validator import validate_sigma_rule
 logger = get_logger(__name__)
 
 MAX_VERIFICATION_RETRIES = 1
-_SECRET_ONLY_REDACTOR = Redactor(internal_domains=(), enabled=True)
 _SCRIPT_TAG_RE = re.compile(r"(?i)</?\s*script\b[^>]*>")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 
 def _unique_preserve(items: list[str]) -> list[str]:
@@ -46,20 +46,50 @@ def _unique_preserve(items: list[str]) -> list[str]:
 
 def _scrub_and_optionally_restore(text: str, runtime: InvestigationRuntime) -> str:
     """Permanently scrub any secret pattern; restore internal entities ONLY if protected."""
+    redacted = str(
+        runtime.redactor.redact_text(text, redaction_map=runtime.redaction_map).redacted
+    )
     if not runtime.restore_internal_entities:
-        # Mask BOTH secrets (permanently) and internal hosts/IPs/emails (reversibly)
-        return str(
-            runtime.redactor.redact_text(text, redaction_map=runtime.redaction_map).redacted
-        )
-    # Protected internal report: permanently scrub secrets, restore ONLY reversible internal tags
-    scrubbed = str(_SECRET_ONLY_REDACTOR.redact_text(text).redacted)
-    return runtime.redaction_map.restore(scrubbed)
+        return redacted
+    # RedactionMap ONLY stores reversible internal hosts/IPs/emails, NEVER secrets
+    return runtime.redaction_map.restore(redacted)
 
 
 def _escape_md_inline(text: str) -> str:
     """Neutralize raw HTML/script tags in untrusted prose while keeping Markdown readable."""
     neutralized = _SCRIPT_TAG_RE.sub(lambda m: html.escape(m.group(0)), text)
     return neutralized.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _render_fenced_code_block(body: str, *, lang: str = "yaml") -> list[str]:
+    """Render a CommonMark-safe fenced code block that content cannot prematurely close."""
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+    max_ticks = max(
+        (len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(normalized)),
+        default=0,
+    )
+    fence = "`" * max(3, max_ticks + 1)
+    return [f"{fence}{lang}", normalized, fence]
+
+
+def _clean_internal_field(
+    value: str,
+    *,
+    category: str,
+    runtime: InvestigationRuntime,
+    prefer_redactor_match: bool = False,
+) -> str:
+    """Scrub secrets permanently; mask structured internal metadata unless protected report."""
+    redacted = str(
+        runtime.redactor.redact_text(value, redaction_map=runtime.redaction_map).redacted
+    )
+    if not runtime.restore_internal_entities:
+        if prefer_redactor_match and redacted != value:
+            return redacted
+        if not redacted:
+            return redacted
+        return runtime.redaction_map.register(category, redacted)
+    return runtime.redaction_map.restore(redacted)
 
 
 def _sanitize_report_structures(
@@ -90,6 +120,7 @@ def _sanitize_report_structures(
     provenance = [
         prov.model_copy(
             update={
+                "source": _clean(prov.source),
                 "target_ref": _clean(prov.target_ref) if prov.target_ref else None,
                 "error_message": _clean(prov.error_message) if prov.error_message else None,
                 "provider_errors": [_clean(err) for err in prov.provider_errors],
@@ -98,14 +129,69 @@ def _sanitize_report_structures(
         )
         for prov in report.provenance
     ]
+    ioc_enrichments = [
+        ioc.model_copy(
+            update={
+                "defanged_value": _clean(ioc.defanged_value),
+                "provider_hits": [
+                    hit.model_copy(
+                        update={
+                            "provider": _clean(hit.provider),
+                            "summary": _clean(hit.summary),
+                            "tags": [_clean(tag) for tag in hit.tags],
+                        }
+                    )
+                    for hit in ioc.provider_hits
+                ],
+            }
+        )
+        for ioc in report.ioc_enrichments
+    ]
     soc_context = report.soc_context
-    if soc_context is not None and soc_context.hostname:
+    if soc_context is not None:
         soc_context = soc_context.model_copy(
             update={
-                "hostname": _clean(soc_context.hostname),
+                "asset_id": (
+                    _clean_internal_field(
+                        soc_context.asset_id,
+                        category="ASSET_ID",
+                        runtime=runtime,
+                    )
+                    if soc_context.asset_id
+                    else None
+                ),
+                "hostname": (
+                    _clean_internal_field(
+                        soc_context.hostname,
+                        category="INTERNAL_HOST",
+                        runtime=runtime,
+                        prefer_redactor_match=True,
+                    )
+                    if soc_context.hostname
+                    else None
+                ),
+                "owner_team": (
+                    _clean_internal_field(
+                        soc_context.owner_team,
+                        category="OWNER_TEAM",
+                        runtime=runtime,
+                    )
+                    if soc_context.owner_team
+                    else None
+                ),
+                "related_alert_ids": [_clean(aid) for aid in soc_context.related_alert_ids],
                 "allowlist_hits": [_clean(hit) for hit in soc_context.allowlist_hits],
             }
         )
+    allowlist_match = report.allowlist_match
+    if allowlist_match is not None and allowlist_match.reason:
+        allowlist_match = allowlist_match.model_copy(
+            update={"reason": _clean(allowlist_match.reason)}
+        )
+    allowlist_conflicts = [
+        conflict.model_copy(update={"reason": _clean(conflict.reason)})
+        for conflict in report.allowlist_conflicts
+    ]
     remediation = report.remediation_plan
     if remediation is not None:
         remediation = remediation.model_copy(
@@ -151,6 +237,9 @@ def _sanitize_report_structures(
             "inferred_conclusions": inferred,
             "evidence_items": evidence_items,
             "provenance": provenance,
+            "ioc_enrichments": ioc_enrichments,
+            "allowlist_match": allowlist_match,
+            "allowlist_conflicts": allowlist_conflicts,
             "soc_context": soc_context,
             "remediation_plan": remediation,
             "limitations": [_clean(x) for x in report.limitations],
@@ -270,9 +359,10 @@ def _render_markdown_report(
         lines.extend(
             [
                 "## Internal SOC Context",
-                f"- **Asset ID**: `{soc.asset_id or 'unmatched'}`",
+                f"- **Asset ID**: `{_escape_md_inline(soc.asset_id or 'unmatched')}`",
+                f"- **Hostname**: `{_escape_md_inline(soc.hostname or 'unknown')}`",
                 f"- **Asset Criticality**: `{soc.asset_criticality}`",
-                f"- **Owner Team**: `{soc.owner_team or 'unknown'}`",
+                f"- **Owner Team**: `{_escape_md_inline(soc.owner_team or 'unknown')}`",
                 (
                     f"- **Related Alerts (24h / Total)**: `{soc.recent_alert_count_24h}` / "
                     f"`{len(soc.related_alert_ids)}`"
@@ -307,9 +397,7 @@ def _render_markdown_report(
             lines.append("### Draft Sigma Detection Rules (Validated YAML)")
             for draft in report.remediation_plan.sigma_rules:
                 lines.append(f"#### {_escape_md_inline(draft.title)}")
-                lines.append("```yaml")
-                lines.append(draft.rule_body.rstrip())
-                lines.append("```")
+                lines.extend(_render_fenced_code_block(draft.rule_body, lang="yaml"))
                 if draft.tuning_notes:
                     lines.append(f"_Tuning notes: {_escape_md_inline(draft.tuning_notes)}_")
         if report.remediation_plan.escalation_notes:
@@ -804,7 +892,9 @@ def make_verify_and_report_node(
         )
         return {
             "threat_analysis": clean_analysis,
-            "remediation_plan": clean_remediation,
+            "remediation_plan": report.remediation_plan,
+            "ioc_enrichments": list(report.ioc_enrichments),
+            "soc_context": report.soc_context,
             "sigma_validation_errors": {} if passed else sigma_errors,
             "verification_result": verification,
             "final_report": report,
