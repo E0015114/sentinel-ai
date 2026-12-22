@@ -1,4 +1,4 @@
-"""Lightweight cybersecurity RAG retrieval evaluator (Recall@5, MRR, Exact-ID, attribution)."""
+"""Lightweight cybersecurity RAG retrieval evaluator (Recall@5, MRR@5, Exact-ID@3, attribution)."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class RagEvalCaseResult(BaseModel):
     query_type: Literal["exact_id", "behavioral"]
     retrieved_external_ids: list[str] = Field(default_factory=list)
     recall_at_5: float = Field(ge=0.0, le=1.0)
-    reciprocal_rank: float = Field(ge=0.0, le=1.0)
+    reciprocal_rank_at_5: float = Field(ge=0.0, le=1.0)
     exact_id_hit_at_3: bool | None = None
     attribution_valid: bool
     relevance_valid: bool
@@ -61,7 +61,7 @@ class RagEvalReport(BaseModel):
     total_queries: int = Field(ge=0)
     exact_id_queries: int = Field(ge=0)
     recall_at_5: float = Field(ge=0.0, le=1.0)
-    mrr: float = Field(ge=0.0, le=1.0)
+    mrr_at_5: float = Field(ge=0.0, le=1.0)
     exact_id_hit_rate_at_3: float = Field(ge=0.0, le=1.0)
     attribution_pass_rate: float = Field(ge=0.0, le=1.0)
     relevance_pass_rate: float = Field(ge=0.0, le=1.0)
@@ -141,7 +141,7 @@ async def evaluate_retrieval(
     dataset_path: Path = DEFAULT_RAG_EVAL_DATASET_PATH,
     top_k: int = 5,
 ) -> RagEvalReport:
-    """Run offline Recall@5 (standard multi-relevant), MRR, Exact-ID@3, and attribution evals."""
+    """Run offline Recall@5 (standard multi-relevant), MRR@5, Exact-ID@3, and attribution evals."""
     cases = load_eval_dataset(dataset_path)
     effective_k = max(5, top_k)
 
@@ -157,7 +157,7 @@ async def evaluate_retrieval(
         )
         top5_chunks = chunks[:5]
 
-        # Unique external_ids in rank order for standard multi-relevant Recall@5 and MRR
+        # Unique external_ids in rank order for standard multi-relevant Recall@5 and MRR@5
         unique_ext_ids: list[str] = []
         seen_ext: set[str] = set()
         for chunk in top5_chunks:
@@ -192,7 +192,7 @@ async def evaluate_retrieval(
                 query_type=case.query_type,
                 retrieved_external_ids=unique_ext_ids,
                 recall_at_5=round(recall_5, 4),
-                reciprocal_rank=round(rr, 4),
+                reciprocal_rank_at_5=round(rr, 4),
                 exact_id_hit_at_3=exact_hit_3,
                 attribution_valid=len(attr_issues) == 0,
                 relevance_valid=len(rel_issues) == 0,
@@ -204,7 +204,7 @@ async def evaluate_retrieval(
     total = len(results)
     exact_cases = [r for r in results if r.query_type == "exact_id"]
     mean_recall_5 = sum(r.recall_at_5 for r in results) / total if total else 0.0
-    mean_mrr = sum(r.reciprocal_rank for r in results) / total if total else 0.0
+    mean_mrr_at_5 = sum(r.reciprocal_rank_at_5 for r in results) / total if total else 0.0
     exact_rate_3 = (
         sum(1 for r in exact_cases if r.exact_id_hit_at_3) / len(exact_cases)
         if exact_cases
@@ -223,7 +223,7 @@ async def evaluate_retrieval(
         total_queries=total,
         exact_id_queries=len(exact_cases),
         recall_at_5=round(mean_recall_5, 4),
-        mrr=round(mean_mrr, 4),
+        mrr_at_5=round(mean_mrr_at_5, 4),
         exact_id_hit_rate_at_3=round(exact_rate_3, 4),
         attribution_pass_rate=round(attr_rate, 4),
         relevance_pass_rate=round(rel_rate, 4),

@@ -179,7 +179,10 @@ def main(argv: list[str] | None = None) -> int:
 
     eval_parser = subparsers.add_parser(
         "rag-eval",
-        help="Run lightweight offline cybersecurity RAG evaluation (Recall@5, MRR, attribution).",
+        help=(
+            "Run lightweight offline cybersecurity RAG evaluation "
+            "(Recall@5, MRR@5, Exact-ID@3, attribution, relevance)."
+        ),
     )
     eval_parser.add_argument(
         "--dataset",
@@ -191,10 +194,12 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument(
         "--auto-ingest",
         action="store_true",
-        help="Automatically ingest offline seeds first if Qdrant collections are empty.",
+        help="Automatically ingest offline seeds first if any Qdrant collection is empty.",
     )
     eval_parser.add_argument("--min-recall", type=float, default=0.85)
-    eval_parser.add_argument("--min-mrr", type=float, default=0.75)
+    eval_parser.add_argument("--min-mrr-at-5", type=float, default=0.75)
+    eval_parser.add_argument("--min-exact-id-hit-at-3", type=float, default=0.95)
+    eval_parser.add_argument("--min-relevance", type=float, default=0.90)
 
     args = parser.parse_args(argv)
 
@@ -374,9 +379,17 @@ def _run_ingest_command(args: argparse.Namespace) -> int:
     with QdrantKnowledgeStore(settings) as store:
         manager = IngestionManager(store, settings=settings)
         summary = manager.run(options)
+        manifest = store.load_manifest()
 
     print(json.dumps(summary.model_dump(mode="json"), indent=2))
-    return 0
+    has_errors = any(bool(s.errors) for s in summary.stats)
+    live_nvd_failed = (
+        options.live
+        and "nvd" in sources
+        and manifest is not None
+        and manifest.nvd_sync.last_attempt_status in {"failed", "interrupted"}
+    )
+    return 1 if (has_errors or live_nvd_failed) else 0
 
 
 async def _run_rag_search_command(args: argparse.Namespace) -> int:
@@ -431,6 +444,7 @@ async def _run_rag_search_command(args: argparse.Namespace) -> int:
 async def _run_rag_eval_command(args: argparse.Namespace) -> int:
     from sentinel_ai.rag.evaluation import evaluate_retrieval
     from sentinel_ai.rag.ingestion.manager import IngestionManager, IngestionOptions
+    from sentinel_ai.rag.models import ALL_KNOWLEDGE_COLLECTIONS
     from sentinel_ai.rag.qdrant_store import QdrantKnowledgeRetriever, QdrantKnowledgeStore
 
     settings = load_settings()
@@ -442,7 +456,9 @@ async def _run_rag_eval_command(args: argparse.Namespace) -> int:
     )
 
     with QdrantKnowledgeStore(settings) as store:
-        if args.auto_ingest and store.count_points("mitre_attack") == 0:
+        if args.auto_ingest and any(
+            store.count_points(col) == 0 for col in ALL_KNOWLEDGE_COLLECTIONS
+        ):
             IngestionManager(store, settings=settings).run(IngestionOptions())
         retriever = QdrantKnowledgeRetriever(store, owns_store=False)
         report = await evaluate_retrieval(
@@ -454,7 +470,9 @@ async def _run_rag_eval_command(args: argparse.Namespace) -> int:
     print(json.dumps(report.model_dump(mode="json"), indent=2))
     passed = (
         report.recall_at_5 >= float(args.min_recall)
-        and report.mrr >= float(args.min_mrr)
+        and report.mrr_at_5 >= float(args.min_mrr_at_5)
+        and report.exact_id_hit_rate_at_3 >= float(args.min_exact_id_hit_at_3)
+        and report.relevance_pass_rate >= float(args.min_relevance)
         and report.attribution_pass_rate >= 1.0
     )
     return 0 if passed else 1

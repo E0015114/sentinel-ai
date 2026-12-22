@@ -8,7 +8,7 @@
 - **Phase 1 (Backend & Persistence)** — Complete: FastAPI application factory, async SQLAlchemy 2.0 + SQLite WAL persistence behind Phase 0 repository protocols, idempotent alert ingestion service, and environment-driven `X-API-Key` RBAC authentication.
 - **Phase 2 (MCP Integration)** — Complete: two independent STDIO FastMCP servers (`sentinel-threat-intel` with 6 `ti_*` tools and `sentinel-soc-context` with 4 strictly read-only `soc_*` tools), explicit IOC-to-provider capability mapping, private-IOC blocking, opt-in mock mode (`SENTINEL_TI_MOCK_FALLBACK=false` default), and shared SQLite asset-seeding bootstrap.
 - **Phase 3 (LangGraph Multi-Agent Orchestration)** — Complete: 5-stage `StateGraph` (`triage`, parallel `enrich_threat_intel` || `enrich_soc_context`, `threat_analysis`, `remediation`, and deterministic `verify_and_report`), provider-agnostic `LLMRouter`, token/wall-clock budgets, PII/secret redaction, prompt-injection framing, and single-retry citation verification.
-- **Phase 4 (Enterprise Cybersecurity RAG & Knowledge Retrieval)** — Complete: local persistent Qdrant hybrid search (dense embeddings + lightweight BM25-inspired TF sparse encoder with Qdrant native `Modifier.IDF` fused via RRF) across four logical collections (`mitre_attack`, `vulnerabilities`, `playbooks_rules`, `incident_knowledge`), separated incremental/versioned ingestion pipeline (MITRE ATT&CK STIX 2.1, CISA KEV, resumable NVD CVE v2.0, Sigma rules, SOC runbooks, and explicitly labeled synthetic/demo incident cases), LangGraph Stage 3/4/5 grounding with symmetric partial-degradation handling, and offline `Recall@5` / `MRR` retrieval evaluation.
+- **Phase 4 (Enterprise Cybersecurity RAG & Knowledge Retrieval)** — Complete: local persistent Qdrant hybrid search (dense embeddings + lightweight BM25-inspired TF sparse encoder with Qdrant native `Modifier.IDF` fused via RRF) across four logical collections (`mitre_attack`, `vulnerabilities`, `playbooks_rules`, `incident_knowledge`), separated incremental/versioned ingestion pipeline (MITRE ATT&CK STIX 2.1, CISA KEV, resumable NVD CVE v2.0, Sigma rules, SOC runbooks, and explicitly labeled synthetic/demo incident cases), LangGraph Stage 3/4/5 grounding with symmetric partial-degradation handling, and offline `Recall@5` / `MRR@5` / `Exact-ID Hit@3` retrieval evaluation.
 - **Upcoming Phases** — Not yet implemented: HITL approval workflows, background workers / SSE API control plane, and Streamlit SOC Workbench.
 
 ---
@@ -168,7 +168,7 @@ uv run sentinel ingest --sources mitre,kev,nvd --live
 # 3. Direct hybrid retrieval inspection with metadata filters and provenance
 uv run sentinel rag-search --collection vulnerabilities --query "CVE-2023-23397 Outlook NTLM" --is-kev
 
-# 4. Run lightweight offline retrieval evaluation (Recall@5, MRR, Exact-ID@3, source attribution)
+# 4. Run lightweight offline retrieval evaluation (Recall@5, MRR@5, Exact-ID@3, attribution, relevance)
 uv run sentinel rag-eval --auto-ingest
 
 # 5. Run end-to-end investigation with Qdrant hybrid RAG (pass --no-rag to disable)

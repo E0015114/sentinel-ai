@@ -80,11 +80,7 @@ def make_remediation_node(
 
         warnings: list[str] = []
         existing_rag = list(state.get("rag_evidence", []))
-        stage_rag_chunks = [
-            c
-            for c in existing_rag
-            if c.collection in {"playbooks_rules", "incident_knowledge"}
-        ]
+        merged_by_id = {c.chunk_id: c for c in existing_rag}
         rag_degraded = bool(state.get("rag_degraded", False))
         rag_failed_collections = list(state.get("rag_failed_collections", []))
         rag_provenance = []
@@ -105,16 +101,12 @@ def make_remediation_node(
                 tasks,
                 stage="remediation",
             )
-            # Combine newly retrieved chunks with existing incident_knowledge reference chunks
-            by_id = {c.chunk_id: c for c in stage_rag_chunks}
+            # Preserve ALL existing rag_evidence (including mitre_attack & vulnerabilities)
+            # and merge newly retrieved remediation chunks by chunk_id
             for chunk in batch.chunks:
-                prev = by_id.get(chunk.chunk_id)
+                prev = merged_by_id.get(chunk.chunk_id)
                 if prev is None or chunk.score > prev.score:
-                    by_id[chunk.chunk_id] = chunk
-            stage_rag_chunks = sorted(
-                by_id.values(),
-                key=lambda c: (c.collection, -c.score, c.chunk_id),
-            )
+                    merged_by_id[chunk.chunk_id] = chunk
             rag_provenance = list(batch.provenance_records)
             if batch.degraded:
                 rag_degraded = True
@@ -123,13 +115,23 @@ def make_remediation_node(
                     rag_failed_collections.append(col)
             warnings.extend(batch.warnings)
 
+        merged_rag_evidence = sorted(
+            merged_by_id.values(),
+            key=lambda c: (c.collection, -c.score, c.chunk_id),
+        )
+        prompt_rag_chunks = [
+            c
+            for c in merged_rag_evidence
+            if c.collection in {"playbooks_rules", "incident_knowledge"}
+        ]
+
         sys_prompt, usr_prompt = build_remediation_prompts(
             alert=state["canonical_alert"],
             threat_analysis=analysis,
             soc_context=state.get("soc_context"),
             redactor=runtime.redactor,
             redaction_map=runtime.redaction_map,
-            rag_chunks=stage_rag_chunks,
+            rag_chunks=prompt_rag_chunks,
             rag_degraded=rag_degraded,
             rag_failed_collections=rag_failed_collections,
             repair_diff=repair_diff,
@@ -184,7 +186,7 @@ def make_remediation_node(
         update: InvestigationState = {
             "remediation_plan": plan,
             "sigma_validation_errors": sigma_errors,
-            "rag_evidence": stage_rag_chunks,
+            "rag_evidence": merged_rag_evidence,
             "rag_degraded": rag_degraded,
             "rag_failed_collections": rag_failed_collections,
             "provenance_records": rag_provenance,

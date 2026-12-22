@@ -399,10 +399,10 @@ async def test_symmetric_partial_rag_degradation_across_threat_analysis_and_reme
         assert len(failed_provs) >= 2
 
 
-async def test_phase4_rag_evaluation_recall_mrr_attribution_and_relevance(
+async def test_phase4_rag_evaluation_recall_mrr_at_5_attribution_and_relevance(
     tmp_path: Path,
 ) -> None:
-    """Verify standard Recall@5, MRR, Exact-ID@3, attribution, and relevance offline."""
+    """Verify standard Recall@5, MRR@5, Exact-ID@3, attribution, and relevance offline."""
     from sentinel_ai.rag.evaluation import DEFAULT_RAG_EVAL_DATASET_PATH, evaluate_retrieval
 
     settings = _make_settings(tmp_path, "rag_eval")
@@ -420,7 +420,7 @@ async def test_phase4_rag_evaluation_recall_mrr_attribution_and_relevance(
 
     assert report.total_queries >= 20
     assert report.recall_at_5 >= 0.85, f"Recall@5 too low: {report.model_dump_json(indent=2)}"
-    assert report.mrr >= 0.75, f"MRR too low: {report.model_dump_json(indent=2)}"
+    assert report.mrr_at_5 >= 0.75, f"MRR@5 too low: {report.model_dump_json(indent=2)}"
     assert report.exact_id_hit_rate_at_3 >= 0.95
     assert report.attribution_pass_rate == 1.0
     assert report.relevance_pass_rate >= 0.90
@@ -430,3 +430,214 @@ async def test_phase4_rag_evaluation_recall_mrr_attribution_and_relevance(
         "playbooks_rules",
         "incident_knowledge",
     }
+
+
+async def test_remediation_node_preserves_threat_analysis_rag_evidence_for_verification(
+    tmp_path: Path,
+) -> None:
+    """Direct remediation_node output preserves mitre_attack & vulnerabilities chunks."""
+    from uuid import uuid4
+
+    from sentinel_ai.orchestration.mcp_client import InvestigationMCPContext
+    from sentinel_ai.orchestration.nodes.remediation import make_remediation_node
+    from sentinel_ai.orchestration.nodes.verify_report import make_verify_and_report_node
+    from sentinel_ai.orchestration.state import InvestigationRuntime, InvestigationState
+    from sentinel_ai.security.redactor import Redactor
+
+    settings = _make_settings(tmp_path, "rem_preserve")
+    dense = HashDenseProvider(dimension=64)
+    sparse = CyberTFBM25SparseProvider()
+    raw = json.loads(SAMPLE_SENTINEL_PATH.read_text(encoding="utf-8"))
+    alert = default_normalizer_registry().normalize(RawAlertEnvelope.model_validate(raw))
+
+    with QdrantKnowledgeStore(settings, dense_provider=dense, sparse_provider=sparse) as store:
+        IngestionManager(store, settings=settings).run(IngestionOptions())
+        retriever = QdrantKnowledgeRetriever(store, owns_store=False)
+
+        mitre_chunk = (
+            await retriever.hybrid_search(
+                collection="mitre_attack",
+                query_text="T1558.003 Kerberoasting",
+                top_k=1,
+            )
+        )[0]
+        vuln_chunk = (
+            await retriever.hybrid_search(
+                collection="vulnerabilities",
+                query_text="CVE-2023-23397",
+                filters=MetadataFilter(external_ids=["CVE-2023-23397"], is_kev=True),
+                top_k=1,
+            )
+        )[0]
+
+        analysis = ThreatAnalysisOutput(
+            verdict="true_positive",
+            severity="critical",
+            confidence=0.9,
+            executive_summary="Kerberoasting with CVE-2023-23397.",
+            observed_evidence=[
+                EvidenceClaim(statement="rubeus.exe observed.", evidence_refs=["ev_alert_process"])
+            ],
+            mitre_mappings=[
+                MitreMapping(
+                    technique_id="T1558.003",
+                    technique_name="Kerberoasting",
+                    tactic="credential-access",
+                    confidence=0.9,
+                    evidence_refs=["ev_alert_process"],
+                    rag_chunk_id=mitre_chunk.chunk_id,
+                )
+            ],
+            cve_correlations=[
+                CVECorrelation(
+                    cve_id="CVE-2023-23397",
+                    is_kev=True,
+                    cvss_score=9.8,
+                    relevance="CISA KEV Outlook NTLM leak.",
+                    rag_chunk_id=vuln_chunk.chunk_id,
+                )
+            ],
+            cited_ioc_ids=[],
+        )
+
+        def rem_handler(_stage: str, _sys: str, _usr: str, _idx: int) -> BaseModel:
+            return RemediationPlanOutput(
+                containment_steps=[
+                    ActionStep(
+                        priority=1,
+                        action="Rotate SPN passwords pending approval.",
+                        target="[INTERNAL_HOST_1]",
+                        requires_human_approval=True,
+                    )
+                ],
+                sigma_rules=[],
+            )
+
+        async with InvestigationMCPContext(settings, transport="in_process") as mcp_ctx:
+            assert mcp_ctx.ti_client is not None
+            assert mcp_ctx.soc_client is not None
+            runtime = InvestigationRuntime(
+                settings=settings,
+                llm_runner=_FakeLLM(rem_handler),
+                ti_client=mcp_ctx.ti_client,
+                soc_client=mcp_ctx.soc_client,
+                redactor=Redactor(internal_domains=settings.get_internal_domains()),
+                budget_tracker=BudgetTracker(),
+                knowledge_retriever=retriever,
+            )
+            rem_node = make_remediation_node(runtime)
+            verify_node = make_verify_and_report_node(runtime)
+
+            state: InvestigationState = {
+                "investigation_id": str(uuid4()),
+                "alert_id": str(alert.alert_id),
+                "correlation_id": str(uuid4()),
+                "canonical_alert": alert,
+                "evidence_items": [],
+                "ioc_enrichments": [],
+                "provenance_records": [],
+                "rag_evidence": [mitre_chunk, vuln_chunk],
+                "rag_degraded": False,
+                "rag_failed_collections": [],
+                "threat_analysis": analysis,
+                "verification_retries": 0,
+                "warnings": [],
+            }
+            rem_update = await rem_node(state)
+            returned_rag_ids = {c.chunk_id for c in rem_update["rag_evidence"]}
+            assert mitre_chunk.chunk_id in returned_rag_ids
+            assert vuln_chunk.chunk_id in returned_rag_ids
+            assert any(c.collection == "playbooks_rules" for c in rem_update["rag_evidence"])
+
+            # Passing remediation_node's rag_evidence directly into verify_and_report succeeds
+            state_for_verify: InvestigationState = {
+                **state,
+                "remediation_plan": rem_update["remediation_plan"],
+                "rag_evidence": rem_update["rag_evidence"],
+            }
+            # Include ev_alert_process so evidence_refs validate cleanly
+            from sentinel_ai.domain.schemas.investigation import EvidenceItem
+
+            state_for_verify["evidence_items"] = [
+                EvidenceItem(
+                    evidence_id="ev_alert_process",
+                    category="alert",
+                    source="alert:ms_sentinel",
+                    summary="rubeus.exe kerberoast",
+                )
+            ]
+            verify_out = await verify_node(state_for_verify)
+            assert verify_out["verification_result"] is not None
+            assert verify_out["verification_result"].passed is True
+            assert verify_out["final_report"] is not None
+            assert len(verify_out["final_report"].cve_correlations) == 1
+            assert verify_out["final_report"].mitre_mappings[0].rag_chunk_id == mitre_chunk.chunk_id
+
+
+def test_cli_ingest_returns_nonzero_on_errors_and_rag_eval_checks_all_collections_and_thresholds(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+) -> None:
+    """Verify CLI ingest error exit code, 4-collection --auto-ingest, MRR@5, and thresholds."""
+    from sentinel_ai import cli
+
+    qdrant_dir = tmp_path / "cli_qdrant"
+    settings = _make_settings(tmp_path, "cli_checks").model_copy(
+        update={"sentinel_qdrant_path": str(qdrant_dir)}
+    )
+    dense = HashDenseProvider(dimension=128)
+    sparse = CyberTFBM25SparseProvider()
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(
+        "sentinel_ai.rag.qdrant_store.create_dense_embedding_provider",
+        lambda _s: dense,
+    )
+    monkeypatch.setattr(
+        "sentinel_ai.rag.qdrant_store.create_sparse_embedding_provider",
+        lambda _s: sparse,
+    )
+
+    # 1. Ingest with an invalid Sigma YAML file -> detailed JSON printed AND exit code == 1
+    bad_sigma_dir = tmp_path / "bad_sigma"
+    bad_sigma_dir.mkdir()
+    (bad_sigma_dir / "broken.yml").write_text("title: Broken Only\n", encoding="utf-8")
+
+    rc_err = cli.main(["ingest", "--sources", "sigma", "--sigma-dir", str(bad_sigma_dir)])
+    ingest_out = capsys.readouterr().out
+    parsed_ingest = json.loads(ingest_out)
+    assert rc_err == 1
+    assert parsed_ingest["stats"][0]["errors"]
+
+    # 2. Populate ONLY mitre_attack, then verify --auto-ingest detects missing 3 collections
+    rc_mitre = cli.main(["ingest", "--sources", "mitre"])
+    capsys.readouterr()
+    assert rc_mitre == 0
+    with QdrantKnowledgeStore(settings, dense_provider=dense, sparse_provider=sparse) as store:
+        assert store.count_points("mitre_attack") > 0
+        assert store.count_points("vulnerabilities") == 0
+        assert store.count_points("playbooks_rules") == 0
+        assert store.count_points("incident_knowledge") == 0
+
+    rc_eval_ok = cli.main(["rag-eval", "--auto-ingest"])
+    eval_out = capsys.readouterr().out
+    parsed_eval = json.loads(eval_out)
+    assert rc_eval_ok == 0
+    assert "mrr_at_5" in parsed_eval
+    assert "mrr" not in parsed_eval
+    assert parsed_eval["mrr_at_5"] >= 0.75
+
+    # All 4 collections are now populated by --auto-ingest
+    with QdrantKnowledgeStore(settings, dense_provider=dense, sparse_provider=sparse) as store:
+        for col in ("mitre_attack", "vulnerabilities", "playbooks_rules", "incident_knowledge"):
+            assert store.count_points(col) > 0
+
+    # 3. Configurable Exact-ID Hit@3 and relevance thresholds fail cleanly when exceeded
+    rc_exact_fail = cli.main(["rag-eval", "--min-exact-id-hit-at-3", "1.01"])
+    capsys.readouterr()
+    assert rc_exact_fail == 1
+
+    rc_rel_fail = cli.main(["rag-eval", "--min-relevance", "1.01"])
+    capsys.readouterr()
+    assert rc_rel_fail == 1
