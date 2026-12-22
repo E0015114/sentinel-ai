@@ -465,7 +465,7 @@ class SocContextService:
 
                 related_alerts = await alert_repo.search(
                     hostname=effective_host,
-                    username=effective_user if not effective_host else None,
+                    username=effective_user,
                     ioc_value=ioc_value,
                     window_hours=window_hours,
                     limit=limit,
@@ -480,6 +480,18 @@ class SocContextService:
                     hostname=effective_host,
                     limit=limit,
                 )
+                if effective_user:
+                    target_user = effective_user.strip().lower()
+                    history = [
+                        (record, alert)
+                        for record, alert in history
+                        if alert is not None
+                        and alert.user is not None
+                        and (
+                            target_user in (alert.user.username or "").lower()
+                            or target_user in (alert.user.email or "").lower()
+                        )
+                    ]
 
                 serialized_alerts: list[dict[str, Any]] = []
                 for alert in related_alerts:

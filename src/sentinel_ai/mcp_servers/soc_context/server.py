@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,8 @@ from sentinel_ai.mcp_servers.soc_context.service import SERVER_NAME, SocContextS
 from sentinel_ai.persistence.bootstrap import (
     DEFAULT_ALLOWLISTS_SEED_PATH,
     DEFAULT_ASSETS_SEED_PATH,
-    initialize_soc_database,
 )
-from sentinel_ai.persistence.database import DatabaseManager, create_database_manager
+from sentinel_ai.persistence.database import DatabaseManager
 
 _READ_ONLY_LOCAL_ANNOTATIONS: dict[str, Any] = {
     "readOnlyHint": True,
@@ -43,6 +43,14 @@ def create_soc_context_server(
         allowlists_path=allowlists_path,
     )
 
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        await service.initialize()
+        try:
+            yield {}
+        finally:
+            await service.close()
+
     mcp = FastMCP(
         name=SERVER_NAME,
         instructions=(
@@ -51,6 +59,7 @@ def create_soc_context_server(
             "asset inventory, and deterministic allowlist rules. Never modifies data or "
             "fabricates missing records."
         ),
+        lifespan=lifespan,
     )
 
     @mcp.tool(
@@ -164,16 +173,8 @@ def create_soc_context_server(
     return mcp
 
 
-async def _bootstrap_soc_db(settings: Settings) -> None:
-    db_manager = create_database_manager(settings.sentinel_database_url)
-    try:
-        await initialize_soc_database(db_manager)
-    finally:
-        await db_manager.dispose()
-
-
 def run_soc_context_stdio(settings: Settings | None = None) -> None:
-    """Configure stderr-only logging, run shared DB bootstrap, and serve over STDIO."""
+    """Configure stderr-only logging and serve sentinel-soc-context over STDIO."""
     resolved_settings = settings if settings is not None else load_settings()
     configure_logging(
         log_level=resolved_settings.sentinel_log_level,
@@ -181,7 +182,5 @@ def run_soc_context_stdio(settings: Settings | None = None) -> None:
         known_secrets=resolved_settings.iter_secret_values(),
         stream=sys.stderr,
     )
-    asyncio.run(_bootstrap_soc_db(resolved_settings))
-
     server = create_soc_context_server(resolved_settings)
     server.run(transport="stdio", show_banner=False)

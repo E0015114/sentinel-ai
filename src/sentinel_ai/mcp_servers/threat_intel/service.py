@@ -7,6 +7,7 @@ import ipaddress
 import time
 from collections import OrderedDict
 from datetime import UTC, datetime
+from types import TracebackType
 from typing import Any, Literal
 
 import httpx
@@ -166,6 +167,21 @@ class ThreatIntelService:
             transport=http_transport,
         )
         self._cache = _BoundedTTLCache(ttl_sec=cache_ttl_sec)
+
+    async def close(self) -> None:
+        """Close the reusable outbound HTTP client cleanly."""
+        await self._http_client.aclose()
+
+    async def __aenter__(self) -> ThreatIntelService:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.close()
 
     async def lookup_ip(self, ip: str) -> dict[str, Any]:
         """Validate a public IP address and query IP-capable providers."""

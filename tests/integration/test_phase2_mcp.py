@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 import pytest
+from fastmcp import Client as FastMCPClient
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from pydantic import SecretStr
 
 from sentinel_ai.config import Settings
 from sentinel_ai.domain.schemas.alert import RawAlertEnvelope
+from sentinel_ai.mcp_servers.common.http_client import (
+    HardenedVendorHttpClient,
+    VendorHttpError,
+)
 from sentinel_ai.mcp_servers.demo import _extract_tool_json, _resolve_sentinel_command
 from sentinel_ai.mcp_servers.soc_context import SocContextService, create_soc_context_server
 from sentinel_ai.mcp_servers.threat_intel import (
@@ -309,14 +315,125 @@ async def test_soc_context_read_only_sqlite_queries_and_shared_asset_seeding(
         assert hist_res["data"]["total_returned"] == 1
         assert hist_res["data"]["investigations"][0]["status"] == "queued"
 
-        # 5. Consolidated incident context
-        ctx_res = await soc_service.get_incident_context(hostname="wks-jdoe-104.corp.local")
+        # 5. Consolidated incident context (respects both hostname AND username)
+        ctx_res = await soc_service.get_incident_context(
+            hostname="wks-jdoe-104.corp.local",
+            username="jdoe",
+        )
         assert ctx_res["ok"] is True
         assert ctx_res["data"]["asset"]["asset_id"] == "asset-wks-104"
         assert len(ctx_res["data"]["related_alerts"]) == 1
         assert len(ctx_res["data"]["investigations"]) == 1
+
+        mismatch_ctx = await soc_service.get_incident_context(
+            hostname="wks-jdoe-104.corp.local",
+            username="unrelated_user",
+        )
+        assert mismatch_ctx["ok"] is True
+        assert mismatch_ctx["data"]["asset"]["asset_id"] == "asset-wks-104"
+        assert mismatch_ctx["data"]["related_alerts"] == []
+        assert mismatch_ctx["data"]["investigations"] == []
     finally:
         await db_manager.dispose()
+
+
+async def test_streaming_size_limit_connection_reuse_and_lifecycle_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Streaming response-size cap aborts immediately before reading remaining chunks
+    chunks_yielded = 0
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal chunks_yielded
+            for _ in range(10):
+                chunks_yielded += 1
+                yield b"a" * 65_536  # 64 KiB per chunk; 5th chunk exceeds 256 KiB
+
+    def oversized_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=OversizedStream())
+
+    http_client = HardenedVendorHttpClient(
+        allowed_hosts=VENDOR_ALLOWED_HOSTS,
+        max_response_bytes=262_144,
+        transport=httpx.MockTransport(oversized_handler),
+    )
+    try:
+        with pytest.raises(VendorHttpError, match="exceeded 262144 byte limit"):
+            await http_client.request_json(
+                "GET",
+                "https://www.virustotal.com/api/v3/domains/example.com",
+                provider="virustotal",
+            )
+        assert chunks_yielded == 5  # Aborted immediately on the chunk crossing 256 KiB
+    finally:
+        await http_client.aclose()
+
+    # 2. ThreatIntelService reuses one AsyncClient across requests and closes cleanly
+    def ok_vt_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "attributes": {
+                        "last_analysis_stats": {
+                            "malicious": 0,
+                            "suspicious": 0,
+                            "harmless": 5,
+                            "undetected": 10,
+                        },
+                        "tags": [],
+                    }
+                }
+            },
+        )
+
+    ti_settings = _make_settings(vt_key="secret_vt_key_reuse_check")
+    ti_svc = ThreatIntelService(ti_settings, http_transport=httpx.MockTransport(ok_vt_handler))
+    await ti_svc.lookup_domain("example.com")
+    first_client = ti_svc._http_client._client
+    assert first_client is not None and not first_client.is_closed
+    await ti_svc.lookup_domain("example.org")
+    assert ti_svc._http_client._client is first_client
+    await ti_svc.close()
+    assert first_client.is_closed
+
+    # 3. SOC MCP server disposes owned DB on shutdown, but preserves externally supplied DB
+    from sentinel_ai.persistence.database import DatabaseManager
+
+    disposed_ids: list[int] = []
+    original_dispose = DatabaseManager.dispose
+
+    async def tracked_dispose(self: DatabaseManager) -> None:
+        disposed_ids.append(id(self))
+        await original_dispose(self)
+
+    monkeypatch.setattr(DatabaseManager, "dispose", tracked_dispose)
+
+    ext_db_file = tmp_path / "external_lifecycle.db"
+    ext_settings = _make_settings(db_path=ext_db_file)
+    external_db = create_database_manager(ext_settings.sentinel_database_url)
+    try:
+        ext_server = create_soc_context_server(ext_settings, db_manager=external_db)
+        async with FastMCPClient(ext_server) as client:
+            res = await client.call_tool("soc_lookup_asset", {"hostname": "dc01.corp.local"})
+            assert _extract_tool_json(res)["data"]["found"] is True
+        # External DatabaseManager must NOT be disposed on server shutdown
+        assert id(external_db) not in disposed_ids
+        assert await external_db.check_health() is True
+    finally:
+        await external_db.dispose()
+
+    disposed_ids.clear()
+    owned_db_file = tmp_path / "owned_lifecycle.db"
+    owned_settings = _make_settings(db_path=owned_db_file)
+    owned_server = create_soc_context_server(owned_settings)
+    async with FastMCPClient(owned_server) as client:
+        res = await client.call_tool("soc_lookup_asset", {"hostname": "dc01.corp.local"})
+        assert _extract_tool_json(res)["data"]["found"] is True
+    # Owned DatabaseManager MUST be disposed on server shutdown
+    assert len(disposed_ids) == 1
 
 
 async def test_stdio_protocol_round_trip_smoke(tmp_path: Path) -> None:

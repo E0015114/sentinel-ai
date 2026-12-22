@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -35,6 +37,13 @@ def create_threat_intel_server(
     resolved_settings = settings if settings is not None else load_settings()
     service = ThreatIntelService(resolved_settings, http_transport=http_transport)
 
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {}
+        finally:
+            await service.close()
+
     mcp = FastMCP(
         name=SERVER_NAME,
         instructions=(
@@ -43,6 +52,7 @@ def create_threat_intel_server(
             "internal corporate domains, enforces provider capability mapping, and returns "
             "structured envelopes with source, UTC timestamp, and provenance."
         ),
+        lifespan=lifespan,
     )
 
     @mcp.tool(
