@@ -21,6 +21,7 @@ from sentinel_ai.domain.exceptions import (
     InvalidStateTransitionError,
     InvestigationTimeoutError,
     ResourceNotFoundError,
+    SentinelError,
     SigmaValidationError,
 )
 from sentinel_ai.domain.ports.auth import AuthContext, Role
@@ -921,8 +922,10 @@ class ApprovalService:
         Never runs against an investigation that has an active shielded task in this process.
         """
         async with self._db_manager.session() as session:
+            inv_repo = SQLInvestigationRepository(session)
             resolving = await SQLApprovalRepository(session).list_by_status("resolving", limit=200)
-            running = await SQLInvestigationRepository(session).list_by_status("running", limit=200)
+            running = await inv_repo.list_by_status("running", limit=200)
+            failed_retryable = await inv_repo.list_by_status("failed_retryable", limit=200)
 
         target_ids: list[UUID] = []
         seen: set[UUID] = set()
@@ -930,7 +933,7 @@ class ApprovalService:
             if ap.investigation_id not in seen:
                 seen.add(ap.investigation_id)
                 target_ids.append(ap.investigation_id)
-        for inv in running:
+        for inv in (*running, *failed_retryable):
             if inv.investigation_id not in seen:
                 seen.add(inv.investigation_id)
                 target_ids.append(inv.investigation_id)
@@ -958,7 +961,14 @@ class ApprovalService:
         active_int_payload: InterruptPayload | None = None
         if snap_interrupts:
             first_int = snap_interrupts[0]
-            active_int_id = str(getattr(first_int, "id", "") or "")
+            raw_id = getattr(first_int, "id", None)
+            active_int_id = str(raw_id).strip() if raw_id is not None else ""
+            if not active_int_id:
+                raise SentinelError(
+                    "LangGraph checkpoint interrupt is missing a stable interrupt ID.",
+                    error_code="ERR_MISSING_INTERRUPT_ID",
+                    details={"investigation_id": str(investigation_id)},
+                )
             active_int_payload = InterruptPayload.model_validate(first_int.value)
 
         async with self._db_manager.immediate_transaction() as session:
@@ -1157,10 +1167,17 @@ class ApprovalService:
                 )
                 return True
 
-            # --- Crash Windows C & D: stuck investigation in 'running' ---
-            if inv.status == "running":
+            # --- Crash Windows C & D: stuck 'running' OR 'failed_retryable' with interrupt ---
+            if inv.status in {"running", "failed_retryable"}:
                 if active_int_id and active_int_payload is not None:
+                    existing_for_int = await approval_repo.get_by_checkpoint_interrupt_id(
+                        active_int_id
+                    )
+                    if existing_for_int is not None and existing_for_int.status == "resolved":
+                        return False
+
                     # Window C: Checkpoint has unpersisted interrupt -> hydrate pending approval
+                    prior_status = inv.status
                     prev_state = build_pause_previous_state(active_int_payload, snap_values)
                     created_ap = await approval_repo.create_pending(
                         ApprovalRecord(
@@ -1199,7 +1216,7 @@ class ApprovalService:
                                 "gate_type": active_int_payload.gate_type,
                                 "checkpoint_interrupt_id": active_int_id,
                                 "reason_for_pause": active_int_payload.reason_for_pause,
-                                "previous_state": {"status": "running"},
+                                "previous_state": {"status": prior_status},
                                 "updated_state": prev_state,
                                 "reconciled": True,
                             },
@@ -1208,8 +1225,13 @@ class ApprovalService:
                         "reconciled_crash_window_c",
                         investigation_id=str(investigation_id),
                         approval_id=str(created_ap.approval_id),
+                        prior_status=prior_status,
                     )
                     return True
+
+                if inv.status == "failed_retryable":
+                    # No persisted interrupt checkpoint; keep normal failed_retryable intact
+                    return False
 
                 final_report = snap_values.get("final_report")
                 if not snap_next and final_report is not None:

@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 from langgraph.types import Command
 from pydantic import BaseModel, SecretStr
-from sqlalchemy import update
+from sqlalchemy import delete, event, update
 
 from sentinel_ai.api import create_app
 from sentinel_ai.config.logging import configure_logging
@@ -804,7 +804,7 @@ async def test_audit_tamper_detection_and_crash_recovery_windows_a_b_c(tmp_path:
     settings = _make_settings(tmp_path, "crash_recovery")
     llm = _FakeLLM(_make_handler(severity="high"))
 
-    # Boot 1: Create 3 paused investigations for Windows A, B, C
+    # Boot 1: Create 4 paused investigations for Windows A, B, C (running), and C (failed_retryable)
     app1 = create_app(settings=settings, llm_runner=llm, mcp_transport="in_process")
     async with (
         app1.router.lifespan_context(app1),
@@ -814,7 +814,7 @@ async def test_audit_tamper_detection_and_crash_recovery_windows_a_b_c(tmp_path:
     ):
         ids: list[str] = []
         ap_ids: list[str] = []
-        for idx in range(3):
+        for idx in range(4):
             s = await client1.post(
                 "/api/v1/alerts",
                 json=_sample_alert(f"CAN-P5-CRASH-{idx}"),
@@ -828,8 +828,8 @@ async def test_audit_tamper_detection_and_crash_recovery_windows_a_b_c(tmp_path:
             ids.append(inv_id)
             ap_ids.append(r.json()["pending_approval"]["approval_id"])
 
-        _inv_a, inv_b, inv_c = ids
-        ap_a, ap_b, ap_c = ap_ids
+        _inv_a, inv_b, inv_c, inv_fr = ids
+        ap_a, ap_b, ap_c, ap_fr = ap_ids
 
         # Simulate Crash Window A: approval stuck in 'resolving' while interrupt is still in ckpt
         async with app1.state.db_manager.immediate_transaction() as session:
@@ -872,16 +872,20 @@ async def test_audit_tamper_detection_and_crash_recovery_windows_a_b_c(tmp_path:
             resume_value=trusted_b.model_dump(mode="json"),
         )
 
-        # Simulate Crash Window C: checkpoint has Gate 1 interrupt, but DB still says 'running'
-        # with no pending approval row persisted
+        # Simulate Crash Window C (running) and failed_retryable with persisted interrupt but
+        # missing approval row
         async with app1.state.db_manager.immediate_transaction() as session:
-            from sqlalchemy import delete
-
             await session.execute(delete(ApprovalORM).where(ApprovalORM.approval_id == ap_c))
             await session.execute(
                 update(InvestigationORM)
                 .where(InvestigationORM.investigation_id == inv_c)
                 .values(status="running")
+            )
+            await session.execute(delete(ApprovalORM).where(ApprovalORM.approval_id == ap_fr))
+            await session.execute(
+                update(InvestigationORM)
+                .where(InvestigationORM.investigation_id == inv_fr)
+                .values(status="failed_retryable", error_code="ERR_INVESTIGATION_TIMEOUT")
             )
 
     # Boot 2: Startup lifespan runs reconcile_inflight_approvals() automatically!
@@ -929,6 +933,25 @@ async def test_audit_tamper_detection_and_crash_recovery_windows_a_b_c(tmp_path:
         assert pend_c["count"] == 1
         assert pend_c["items"][0]["gate_type"] == "verdict"
 
+        # Window C (failed_retryable) recovered -> missing pending approval hydrated cleanly
+        inv_fr_rec = (
+            await client2.get(
+                f"/api/v1/investigations/{inv_fr}",
+                headers={"X-API-Key": ANALYST_KEY},
+            )
+        ).json()
+        assert inv_fr_rec["status"] == "awaiting_approval"
+        assert inv_fr_rec["error_code"] is None
+        pend_fr = (
+            await client2.get(
+                "/api/v1/approvals/pending",
+                params={"investigation_id": inv_fr},
+                headers={"X-API-Key": ANALYST_KEY},
+            )
+        ).json()
+        assert pend_fr["count"] == 1
+        assert pend_fr["items"][0]["gate_type"] == "verdict"
+
         # Tamper with seq_id=2 in audit_events for inv_b -> verify_audit_chain detects it!
         verify_ok = (
             await client2.get(
@@ -955,3 +978,64 @@ async def test_audit_tamper_detection_and_crash_recovery_windows_a_b_c(tmp_path:
         ).json()
         assert verify_bad["valid"] is False
         assert verify_bad["broken_at_seq"] == 2
+
+
+async def test_api_alert_ingestion_uses_begin_immediate_for_alert_and_audit(
+    tmp_path: Path,
+) -> None:
+    """Verify POST /api/v1/alerts uses BEGIN IMMEDIATE for the complete write+audit tx."""
+    settings = _make_settings(tmp_path, "ingest_begin_immediate")
+    app = create_app(
+        settings=settings,
+        llm_runner=_FakeLLM(_make_handler()),
+        mcp_transport="in_process",
+    )
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_sql.append(statement.strip())
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        event.listen(app.state.db_manager.engine.sync_engine, "before_cursor_execute", _capture_sql)
+        try:
+            res = await client.post(
+                "/api/v1/alerts",
+                json=_sample_alert("CAN-P5-BEGIN-IMM"),
+                headers={"X-API-Key": INGESTOR_KEY},
+            )
+        finally:
+            event.remove(
+                app.state.db_manager.engine.sync_engine,
+                "before_cursor_execute",
+                _capture_sql,
+            )
+
+        assert res.status_code == 202
+        inv_id = res.json()["investigation_id"]
+        assert any(stmt.upper() == "BEGIN IMMEDIATE" for stmt in executed_sql), executed_sql
+        # Ensure BEGIN IMMEDIATE preceded the very first SELECT/INSERT in the ingestion request
+        begin_idx = next(
+            i for i, stmt in enumerate(executed_sql) if stmt.upper() == "BEGIN IMMEDIATE"
+        )
+        assert begin_idx == 0, f"Expected BEGIN IMMEDIATE first, got {executed_sql[:5]}"
+
+        audit_res = await client.get(
+            f"/api/v1/investigations/{inv_id}/audit",
+            headers={"X-API-Key": ANALYST_KEY},
+        )
+        assert audit_res.status_code == 200
+        assert audit_res.json()["count"] == 1
+        assert audit_res.json()["items"][0]["event_type"] == "investigation_queued"
+        assert audit_res.json()["items"][0]["seq_id"] == 1

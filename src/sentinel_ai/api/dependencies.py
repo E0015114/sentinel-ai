@@ -65,8 +65,18 @@ def get_normalizer_registry(request: Request) -> NormalizerRegistry:
 async def get_db_session(
     db_manager: Annotated[DatabaseManager, Depends(get_db_manager)],
 ) -> AsyncIterator[AsyncSession]:
-    """Yield a scoped async SQLAlchemy session for the current request."""
+    """Yield a scoped async SQLAlchemy session for read/standard requests."""
     async with db_manager.session() as session:
+        yield session
+
+
+async def get_immediate_db_session(
+    db_manager: Annotated[DatabaseManager, Depends(get_db_manager)],
+) -> AsyncIterator[AsyncSession]:
+    """Yield an AsyncSession started with SQLite BEGIN IMMEDIATE for atomic write+audit flows."""
+    async with db_manager.session() as session:
+        if db_manager.is_sqlite:
+            await session.connection(execution_options={"sqlite_immediate": True})
         yield session
 
 
@@ -92,20 +102,15 @@ def get_audit_repository(
 
 
 def get_alert_ingestion_service(
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    alert_repo: Annotated[SQLAlertRepository, Depends(get_alert_repository)],
-    investigation_repo: Annotated[
-        SQLInvestigationRepository, Depends(get_investigation_repository)
-    ],
-    audit_repo: Annotated[SQLAuditRepository, Depends(get_audit_repository)],
+    session: Annotated[AsyncSession, Depends(get_immediate_db_session)],
     normalizer_registry: Annotated[NormalizerRegistry, Depends(get_normalizer_registry)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AlertIngestionService:
-    """Wire AlertIngestionService with repositories, audit log, normalizer, and settings."""
+    """Wire AlertIngestionService over a BEGIN IMMEDIATE session (alert + inv + audit)."""
     return AlertIngestionService(
-        alert_repo=alert_repo,
-        investigation_repo=investigation_repo,
-        audit_repo=audit_repo,
+        alert_repo=SQLAlertRepository(session),
+        investigation_repo=SQLInvestigationRepository(session),
+        audit_repo=SQLAuditRepository(session),
         normalizer_registry=normalizer_registry,
         settings=settings,
         transaction=session,

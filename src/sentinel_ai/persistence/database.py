@@ -88,6 +88,11 @@ class DatabaseManager:
         """Return the async session factory."""
         return self._session_factory
 
+    @property
+    def is_sqlite(self) -> bool:
+        """Return True when backed by SQLite."""
+        return self._is_sqlite
+
     async def init_db(self) -> None:
         """Create Phase 1 tables idempotently on application startup."""
         async with self._engine.begin() as conn:

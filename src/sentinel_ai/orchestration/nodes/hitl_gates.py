@@ -32,7 +32,10 @@ from sentinel_ai.domain.schemas.investigation import (
     ThreatAnalysisOutput,
     VerdictType,
 )
-from sentinel_ai.domain.schemas.remediation import compute_remediation_digest
+from sentinel_ai.domain.schemas.remediation import (
+    RemediationPlanOutput,
+    compute_remediation_digest,
+)
 from sentinel_ai.orchestration.nodes.verify_report import (
     finalize_and_render_report,
     remediation_has_drafts,
@@ -110,65 +113,138 @@ def should_pause_for_verdict(
     return True, "Verdict approval required: " + "; ".join(reasons) + "."
 
 
+def _scrub_str(text: str) -> str:
+    scrubbed, _ = Redactor.scrub_secrets_only(text)
+    return scrubbed
+
+
+def _scrub_value(value: Any) -> Any:
+    """Recursively scrub secret patterns from strings, lists, and dicts."""
+    if isinstance(value, str):
+        return _scrub_str(value)
+    if isinstance(value, list):
+        return [_scrub_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _scrub_value(v) for k, v in value.items()}
+    return value
+
+
+def scrub_remediation_secrets(plan: RemediationPlanOutput) -> RemediationPlanOutput:
+    """Permanently scrub secret patterns from every text field in a draft RemediationPlanOutput."""
+    return plan.model_copy(
+        update={
+            "containment_steps": [
+                step.model_copy(
+                    update={
+                        "action": _scrub_str(step.action),
+                        "target": _scrub_str(step.target),
+                        "rollback_notes": _scrub_str(step.rollback_notes),
+                        "source_chunk_id": (
+                            _scrub_str(step.source_chunk_id)
+                            if step.source_chunk_id is not None
+                            else None
+                        ),
+                    }
+                )
+                for step in plan.containment_steps
+            ],
+            "eradication_recovery_steps": [
+                step.model_copy(
+                    update={
+                        "action": _scrub_str(step.action),
+                        "target": _scrub_str(step.target),
+                        "rollback_notes": _scrub_str(step.rollback_notes),
+                        "source_chunk_id": (
+                            _scrub_str(step.source_chunk_id)
+                            if step.source_chunk_id is not None
+                            else None
+                        ),
+                    }
+                )
+                for step in plan.eradication_recovery_steps
+            ],
+            "sigma_rules": [
+                draft.model_copy(
+                    update={
+                        "title": _scrub_str(draft.title),
+                        "rule_body": _scrub_str(draft.rule_body),
+                        "mitre_technique_ids": [_scrub_str(t) for t in draft.mitre_technique_ids],
+                        "tuning_notes": _scrub_str(draft.tuning_notes),
+                    }
+                )
+                for draft in plan.sigma_rules
+            ],
+            "escalation_notes": _scrub_str(plan.escalation_notes),
+        }
+    )
+
+
 def build_verdict_interrupt_payload(
     state: InvestigationState,
     *,
     reason_for_pause: str,
 ) -> InterruptPayload:
-    """Build a pure, redacted, JSON-serializable Gate 1 InterruptPayload."""
+    """Build a pure, secret-scrubbed, JSON-serializable Gate 1 InterruptPayload."""
     analysis = state["threat_analysis"]
     assert analysis is not None
     inv_id = UUID(state["investigation_id"])
 
     supporting: list[dict[str, Any]] = []
     for claim in analysis.observed_evidence[:6]:
-        clean_stmt, _ = Redactor.scrub_secrets_only(claim.statement)
         supporting.append(
-            {
-                "type": "observed_evidence",
-                "statement": clean_stmt[:400],
-                "evidence_refs": list(claim.evidence_refs),
-            }
+            _scrub_value(
+                {
+                    "type": "observed_evidence",
+                    "statement": claim.statement[:400],
+                    "evidence_refs": list(claim.evidence_refs),
+                }
+            )
         )
     for ioc in state.get("ioc_enrichments", [])[:8]:
         supporting.append(
-            {
-                "type": "ioc_enrichment",
-                "ioc_id": ioc.ioc_id,
-                "ioc_type": ioc.ioc_type,
-                "defanged_value": ioc.defanged_value,
-                "verdict": ioc.verdict,
-                "risk_score": ioc.risk_score,
-                "is_mock": ioc.is_mock,
-            }
+            _scrub_value(
+                {
+                    "type": "ioc_enrichment",
+                    "ioc_id": ioc.ioc_id,
+                    "ioc_type": ioc.ioc_type,
+                    "defanged_value": ioc.defanged_value,
+                    "verdict": ioc.verdict,
+                    "risk_score": ioc.risk_score,
+                    "is_mock": ioc.is_mock,
+                }
+            )
         )
     soc = state.get("soc_context")
     if soc is not None:
         supporting.append(
-            {
-                "type": "soc_context",
-                "asset_criticality": soc.asset_criticality,
-                "recent_alert_count_24h": soc.recent_alert_count_24h,
-            }
+            _scrub_value(
+                {
+                    "type": "soc_context",
+                    "asset_criticality": soc.asset_criticality,
+                    "recent_alert_count_24h": soc.recent_alert_count_24h,
+                }
+            )
         )
 
-    summary_clean, _ = Redactor.scrub_secrets_only(analysis.executive_summary)
+    summary_clean = _scrub_str(analysis.executive_summary)
+    warnings_clean = [_scrub_str(w) for w in list(state.get("warnings", []))[:10]]
+    reason_clean = _scrub_str(reason_for_pause)
     return InterruptPayload(
         investigation_id=inv_id,
         gate_type="verdict",
         proposed_verdict=analysis.verdict,
         proposed_severity=analysis.severity,
         confidence=analysis.confidence,
-        mitre_ids=[m.technique_id for m in analysis.mitre_mappings],
+        mitre_ids=[_scrub_str(m.technique_id) for m in analysis.mitre_mappings],
         key_evidence_summary=summary_clean[:2000],
         supporting_evidence=supporting,
-        warnings=list(state.get("warnings", []))[:10],
-        reason_for_pause=reason_for_pause[:500],
+        warnings=warnings_clean,
+        reason_for_pause=reason_clean[:500],
     )
 
 
 def build_remediation_interrupt_payload(state: InvestigationState) -> InterruptPayload:
-    """Build a pure, verified Gate 2 InterruptPayload for draft remediation review."""
+    """Build a pure, verified, secret-scrubbed Gate 2 InterruptPayload for draft review."""
     analysis = state["threat_analysis"]
     remediation = state.get("remediation_plan")
     assert analysis is not None
@@ -183,7 +259,13 @@ def build_remediation_interrupt_payload(state: InvestigationState) -> InterruptP
         if verification is None or verification.status == "verified"
         else "degraded"
     )
-    summary_clean, _ = Redactor.scrub_secrets_only(analysis.executive_summary)
+    summary_clean = _scrub_str(analysis.executive_summary)
+    remediation_clean = scrub_remediation_secrets(remediation)
+    warnings_clean = [_scrub_str(w) for w in list(state.get("warnings", []))[:10]]
+    reason_clean = _scrub_str(
+        "Verified draft remediation steps and detection rules require authorized analyst "
+        "approval before finalization (draft-only; never auto-executed)."
+    )
 
     return InterruptPayload(
         investigation_id=inv_id,
@@ -191,16 +273,13 @@ def build_remediation_interrupt_payload(state: InvestigationState) -> InterruptP
         proposed_verdict=eff_verdict,
         proposed_severity=eff_severity,
         confidence=analysis.confidence,
-        mitre_ids=[m.technique_id for m in analysis.mitre_mappings],
+        mitre_ids=[_scrub_str(m.technique_id) for m in analysis.mitre_mappings],
         key_evidence_summary=summary_clean[:2000],
-        proposed_remediation=remediation,
-        proposed_remediation_digest=compute_remediation_digest(remediation),
+        proposed_remediation=remediation_clean,
+        proposed_remediation_digest=compute_remediation_digest(remediation_clean),
         verification_status=ver_status,
-        warnings=list(state.get("warnings", []))[:10],
-        reason_for_pause=(
-            "Verified draft remediation steps and detection rules require authorized analyst "
-            "approval before finalization (draft-only; never auto-executed)."
-        ),
+        warnings=warnings_clean,
+        reason_for_pause=reason_clean[:500],
     )
 
 
@@ -276,8 +355,9 @@ def make_remediation_approval_node(
 
         assert remediation is not None
         payload = build_remediation_interrupt_payload(state)
+        clean_remediation = payload.proposed_remediation or scrub_remediation_secrets(remediation)
         proposed_digest = payload.proposed_remediation_digest or compute_remediation_digest(
-            remediation
+            clean_remediation
         )
 
         # Pure interrupt call: suspends execution until ApprovalService resumes via Command(resume=)
@@ -287,21 +367,21 @@ def make_remediation_approval_node(
         warnings: list[str] = []
         approval_status: RemediationApprovalStatus
         if decision.decision == "approve":
-            final_plan = remediation
+            final_plan = clean_remediation
             approval_status = "approved_draft"
             rejected_draft = None
             rejected_digest = None
         elif decision.decision == "edit":
             assert decision.edited_remediation is not None
-            final_plan = decision.edited_remediation
+            final_plan = scrub_remediation_secrets(decision.edited_remediation)
             approval_status = "edited_draft"
             rejected_draft = None
             rejected_digest = None
         else:
-            # Rejected: clear active remediation_plan while preserving complete draft + digest
+            # Rejected: clear active remediation_plan while preserving complete scrubbed draft
             final_plan = None
             approval_status = "rejected"
-            rejected_draft = remediation
+            rejected_draft = clean_remediation
             rejected_digest = proposed_digest
             warnings.append(
                 f"Draft remediation plan (sha256={proposed_digest[:12]}...) was rejected by "

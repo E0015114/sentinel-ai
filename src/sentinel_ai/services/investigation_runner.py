@@ -71,15 +71,22 @@ class InvestigationRunOutcome:
 
 
 def extract_interrupt_info(result: dict[str, Any]) -> tuple[str, InterruptPayload] | None:
-    """Extract (checkpoint_interrupt_id, InterruptPayload) from a paused LangGraph result."""
+    """Extract (checkpoint_interrupt_id, InterruptPayload) from a paused LangGraph result.
+
+    Fails explicitly if LangGraph emits an interrupt without a stable non-empty ID.
+    """
     raw_interrupts = result.get("__interrupt__")
     if not raw_interrupts:
         return None
     first = raw_interrupts[0]
-    interrupt_id = str(getattr(first, "id", "") or "")
-    value = getattr(first, "value", first)
+    raw_id = getattr(first, "id", None)
+    interrupt_id = str(raw_id).strip() if raw_id is not None else ""
     if not interrupt_id:
-        interrupt_id = f"interrupt-{uuid4()}"
+        raise SentinelError(
+            "LangGraph returned an interrupt without a stable interrupt ID.",
+            error_code="ERR_MISSING_INTERRUPT_ID",
+        )
+    value = getattr(first, "value", first)
     payload = InterruptPayload.model_validate(value)
     return interrupt_id, payload
 
@@ -167,6 +174,7 @@ def build_paused_investigation_record(
             "budget_usage": state.get("budget_usage", record.budget_usage),
             "warnings": list(state.get("warnings", record.warnings)),
             "error_code": None,
+            "completed_at": None,
         }
     )
 
