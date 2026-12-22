@@ -109,6 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable Phase 4 Qdrant hybrid RAG retrieval for this investigation.",
     )
+    investigate_parser.add_argument(
+        "--no-hitl",
+        action="store_true",
+        help="Disable Phase 5 HITL approval pauses for single-shot non-interactive CLI runs.",
+    )
 
     ingest_parser = subparsers.add_parser(
         "ingest",
@@ -277,6 +282,7 @@ async def _run_investigate_command(args: argparse.Namespace) -> int:
 
     runner = InvestigationRunnerService(
         settings,
+        hitl_enabled=False if bool(args.no_hitl) else settings.sentinel_hitl_enabled,
         mcp_transport=args.mcp_transport,
         knowledge_retriever=retriever,
     )
@@ -296,6 +302,15 @@ async def _run_investigate_command(args: argparse.Namespace) -> int:
         await runner.close()
         if retriever is not None:
             retriever.close()
+
+    if outcome.pending_approval is not None:
+        paused_summary = {
+            "status": outcome.record.status,
+            "investigation_id": str(outcome.record.investigation_id),
+            "pending_approval": outcome.pending_approval.model_dump(mode="json"),
+        }
+        print(json.dumps(paused_summary, indent=2))
+        return 0
 
     if outcome.report is None:
         print("Investigation completed without a final report.", file=sys.stderr)

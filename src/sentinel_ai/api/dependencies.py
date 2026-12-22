@@ -12,9 +12,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sentinel_ai.config.settings import Settings
 from sentinel_ai.domain.ports.auth import AuthContext, AuthProvider, Role
 from sentinel_ai.orchestration.normalizers import NormalizerRegistry
+from sentinel_ai.persistence.checkpointer import CheckpointerManager
 from sentinel_ai.persistence.database import DatabaseManager
-from sentinel_ai.persistence.repositories import SQLAlertRepository, SQLInvestigationRepository
+from sentinel_ai.persistence.repositories import (
+    SQLAlertRepository,
+    SQLAuditRepository,
+    SQLInvestigationRepository,
+)
 from sentinel_ai.services.alert_ingestion import AlertIngestionService
+from sentinel_ai.services.approval_service import ApprovalService
+from sentinel_ai.services.investigation_runner import InvestigationRunnerService
 
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -27,6 +34,22 @@ def get_settings(request: Request) -> Settings:
 def get_db_manager(request: Request) -> DatabaseManager:
     """Return the DatabaseManager bound to app.state."""
     return cast(DatabaseManager, request.app.state.db_manager)
+
+
+def get_checkpointer_manager(request: Request) -> CheckpointerManager | None:
+    """Return the CheckpointerManager bound to app.state (if configured)."""
+    mgr = getattr(request.app.state, "checkpointer_manager", None)
+    return cast(CheckpointerManager | None, mgr)
+
+
+def get_investigation_runner(request: Request) -> InvestigationRunnerService:
+    """Return the InvestigationRunnerService bound to app.state."""
+    return cast(InvestigationRunnerService, request.app.state.investigation_runner)
+
+
+def get_approval_service(request: Request) -> ApprovalService:
+    """Return the ApprovalService bound to app.state."""
+    return cast(ApprovalService, request.app.state.approval_service)
 
 
 def get_auth_provider(request: Request) -> AuthProvider:
@@ -61,19 +84,28 @@ def get_investigation_repository(
     return SQLInvestigationRepository(session)
 
 
+def get_audit_repository(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SQLAuditRepository:
+    """Build a request-scoped SQLAuditRepository."""
+    return SQLAuditRepository(session)
+
+
 def get_alert_ingestion_service(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     alert_repo: Annotated[SQLAlertRepository, Depends(get_alert_repository)],
     investigation_repo: Annotated[
         SQLInvestigationRepository, Depends(get_investigation_repository)
     ],
+    audit_repo: Annotated[SQLAuditRepository, Depends(get_audit_repository)],
     normalizer_registry: Annotated[NormalizerRegistry, Depends(get_normalizer_registry)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AlertIngestionService:
-    """Wire AlertIngestionService with repositories, normalizer, and settings."""
+    """Wire AlertIngestionService with repositories, audit log, normalizer, and settings."""
     return AlertIngestionService(
         alert_repo=alert_repo,
         investigation_repo=investigation_repo,
+        audit_repo=audit_repo,
         normalizer_registry=normalizer_registry,
         settings=settings,
         transaction=session,

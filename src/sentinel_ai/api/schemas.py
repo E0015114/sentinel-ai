@@ -6,10 +6,19 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from sentinel_ai.domain.schemas.alert import CanonicalAlert, SeverityLevel, SourceSystem
+from sentinel_ai.domain.schemas.approval import (
+    ApprovalDecisionType,
+    ApprovalRecord,
+    OverrideSeverityType,
+    OverrideVerdictType,
+    RemediationDecisionType,
+)
+from sentinel_ai.domain.schemas.audit import AuditEventRecord
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord, InvestigationStatus
+from sentinel_ai.domain.schemas.remediation import RemediationPlanOutput
 
 
 class HealthStatusResponse(BaseModel):
@@ -103,3 +112,107 @@ class ProblemDetails(BaseModel):
     error_code: str
     request_id: str | None = None
     errors: list[dict[str, Any]] | None = None
+
+
+class VerdictApprovalRequest(BaseModel):
+    """HTTP request body for Gate 1 verdict approval (identity comes strictly from AuthContext)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: UUID | None = None
+    decision: ApprovalDecisionType
+    override_verdict: OverrideVerdictType | None = None
+    override_severity: OverrideSeverityType | None = None
+    comments: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> VerdictApprovalRequest:
+        notes = (self.comments or "").strip()
+        if self.decision == "approve":
+            if self.override_verdict is not None or self.override_severity is not None:
+                raise ValueError(
+                    "override_verdict and override_severity must be null when decision is 'approve'"
+                )
+        elif self.decision == "override_verdict":
+            if self.override_verdict is None and self.override_severity is None:
+                raise ValueError(
+                    "At least one of override_verdict or override_severity is required "
+                    "for 'override_verdict'"
+                )
+            if not notes:
+                raise ValueError("comments are required when overriding a verdict")
+        elif self.decision == "reject_as_fp":
+            if not notes:
+                raise ValueError("comments are required when rejecting as false positive")
+            if self.override_verdict is not None and self.override_verdict != "false_positive":
+                raise ValueError(
+                    "override_verdict must be 'false_positive' or null for 'reject_as_fp'"
+                )
+        return self
+
+
+class RemediationApprovalRequest(BaseModel):
+    """HTTP request body for Gate 2 draft remediation approval (never auto-executed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: UUID | None = None
+    decision: RemediationDecisionType
+    edited_remediation: RemediationPlanOutput | None = None
+    comments: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> RemediationApprovalRequest:
+        notes = (self.comments or "").strip()
+        if self.decision == "edit":
+            if self.edited_remediation is None:
+                raise ValueError("edited_remediation is required when decision is 'edit'")
+            if not notes:
+                raise ValueError("comments are required when editing remediation steps")
+        else:
+            if self.edited_remediation is not None:
+                raise ValueError("edited_remediation must be null unless decision is 'edit'")
+            if self.decision == "reject" and not notes:
+                raise ValueError("comments (rejection rationale) are required for 'reject'")
+        return self
+
+
+class ApprovalListResponse(BaseModel):
+    """List response for pending or historical HITL approval records."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ApprovalRecord]
+    count: int = Field(ge=0)
+
+
+class ApprovalDecisionResponse(BaseModel):
+    """Response returned after submitting a Gate 1 or Gate 2 approval decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval: ApprovalRecord
+    investigation_id: UUID
+    investigation_status: InvestigationStatus
+    next_pending_approval: ApprovalRecord | None = None
+    replayed: bool = False
+
+
+class InvestigationRunResponse(BaseModel):
+    """Response returned when running a queued investigation via /api/v1/investigations/{id}/run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation: InvestigationRecord
+    pending_approval: ApprovalRecord | None = None
+    correlation_id: str
+
+
+class AuditEventListResponse(BaseModel):
+    """List response for ordered hash-chained investigation audit events."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    items: list[AuditEventRecord]
+    count: int = Field(ge=0)

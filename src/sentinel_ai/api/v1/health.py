@@ -7,9 +7,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Response, status
 
 from sentinel_ai import __version__
-from sentinel_ai.api.dependencies import get_db_manager, get_settings
+from sentinel_ai.api.dependencies import (
+    get_checkpointer_manager,
+    get_db_manager,
+    get_settings,
+)
 from sentinel_ai.api.schemas import HealthStatusResponse, ReadinessResponse, VersionResponse
 from sentinel_ai.config.settings import Settings
+from sentinel_ai.persistence.checkpointer import CheckpointerManager
 from sentinel_ai.persistence.database import DatabaseManager
 
 router = APIRouter(tags=["health"])
@@ -25,12 +30,18 @@ async def health_live() -> HealthStatusResponse:
 async def health_ready(
     response: Response,
     db_manager: Annotated[DatabaseManager, Depends(get_db_manager)],
+    checkpointer_manager: Annotated[
+        CheckpointerManager | None, Depends(get_checkpointer_manager)
+    ],
 ) -> ReadinessResponse:
-    """Readiness check verifying SQLite database connectivity."""
+    """Readiness check verifying SQLite domain database and checkpointer connectivity."""
     db_ok = await db_manager.check_health()
-    if not db_ok:
+    ckpt_ok = (
+        await checkpointer_manager.check_health() if checkpointer_manager is not None else True
+    )
+    if not db_ok or not ckpt_ok:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return ReadinessResponse(status="degraded", database="error")
+        return ReadinessResponse(status="degraded", database="ok" if db_ok else "error")
     return ReadinessResponse(status="ready", database="ok")
 
 
