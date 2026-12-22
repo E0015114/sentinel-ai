@@ -13,6 +13,12 @@ dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "fastmcp>=2.10.0,<5.0.0",
     "httpx>=0.28.0,<1.0.0",
+    "langchain-anthropic>=0.3.0,<2.0.0",
+    "langchain-core>=0.3.0,<2.0.0",
+    "langchain-google-genai>=2.0.0,<5.0.0",
+    "langchain-ollama>=0.2.0,<2.0.0",
+    "langchain-openai>=0.3.0,<2.0.0",
+    "langgraph>=0.3.0,<2.0.0",
     "pydantic>=2.10.0,<3.0.0",
     "pydantic-settings>=2.7.0,<3.0.0",
     "pyyaml>=6.0.2,<7.0.0",
@@ -59,7 +65,17 @@ mypy_path = "src"
 packages = ["sentinel_ai"]
 
 [[tool.mypy.overrides]]
-module = ["tldextract.*", "fastmcp.*", "mcp.*"]
+module = [
+    "tldextract.*",
+    "fastmcp.*",
+    "mcp.*",
+    "langgraph.*",
+    "langchain_core.*",
+    "langchain_google_genai.*",
+    "langchain_openai.*",
+    "langchain_anthropic.*",
+    "langchain_ollama.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

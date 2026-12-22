@@ -11,9 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from sentinel_ai.domain.schemas.alert import CanonicalAlert
 from sentinel_ai.domain.schemas.approval import AnalystDecision, InterruptPayload
 from sentinel_ai.domain.schemas.mcp import (
+    AllowlistMatch,
     CVEEnrichmentResult,
     IOCEnrichmentResult,
     SocContextResult,
+    ToolProvenanceMode,
 )
 
 InvestigationStatus = Literal[
@@ -47,6 +49,88 @@ VerdictType = Literal[
 ]
 
 InvestigationSeverity = Literal["low", "medium", "high", "critical"]
+InvestigationScope = Literal["fast_path_close", "standard", "deep"]
+EvidenceCategory = Literal["alert", "allowlist", "threat_intel", "soc_context"]
+
+
+class AllowlistConflict(BaseModel):
+    """Deterministic high-risk signal that prevents safe allowlist auto-closure."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+    field_source: str = Field(min_length=1, max_length=128)
+
+
+class InvestigationPlan(BaseModel):
+    """Structured triage investigation plan guiding enrichment scope and targets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope: InvestigationScope = "standard"
+    target_ioc_ids: list[str] = Field(default_factory=list)
+    soc_lookup_targets: list[str] = Field(default_factory=list)
+    enrichment_steps: list[str] = Field(default_factory=list)
+    rationale: str = Field(min_length=1, max_length=500)
+
+
+class EvidenceItem(BaseModel):
+    """Normalized, verifiable forensic evidence record collected during investigation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str = Field(min_length=2, max_length=128)
+    category: EvidenceCategory
+    source: str = Field(min_length=1, max_length=128)
+    summary: str = Field(min_length=1, max_length=1500)
+    observed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    is_mock: bool = False
+
+
+class EvidenceProvenance(BaseModel):
+    """Preserved MCP/external intelligence or internal SOC provenance record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: str = Field(min_length=1, max_length=64)
+    tool: str = Field(min_length=1, max_length=64)
+    source: str = Field(min_length=1, max_length=128)
+    mode: ToolProvenanceMode = "live"
+    target_ref: str | None = Field(default=None, max_length=128)
+    ok: bool = True
+    error_code: str | None = Field(default=None, max_length=64)
+    error_message: str | None = Field(default=None, max_length=500)
+    is_mock: bool = False
+    cached: bool = False
+    latency_ms: int = Field(default=0, ge=0)
+    providers_queried: list[str] = Field(default_factory=list)
+    providers_unconfigured: list[str] = Field(default_factory=list)
+    providers_unsupported: list[str] = Field(default_factory=list)
+    providers_mocked: list[str] = Field(default_factory=list)
+    provider_errors: list[str] = Field(default_factory=list)
+    note: str | None = Field(default=None, max_length=500)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class EvidenceClaim(BaseModel):
+    """Direct observation grounded strictly in collected alert, TI, or SOC evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    statement: str = Field(min_length=1, max_length=600)
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class InferredConclusion(BaseModel):
+    """Analytical inference explicitly separated from direct observations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conclusion: str = Field(min_length=1, max_length=600)
+    supporting_evidence_refs: list[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0.0, le=1.0)
+    reasoning: str = Field(default="", max_length=600)
 
 
 class BudgetUsage(BaseModel):
@@ -88,6 +172,9 @@ class TriageOutput(BaseModel):
     initial_severity: InvestigationSeverity
     false_positive_likelihood: float = Field(ge=0.0, le=1.0)
     fast_path_close: bool = False
+    investigation_scope: InvestigationScope = "standard"
+    target_ioc_ids: list[str] = Field(default_factory=list)
+    enrichment_steps: list[str] = Field(default_factory=list)
     investigation_hypotheses: list[str] = Field(default_factory=list, max_length=4)
     rationale: str = Field(min_length=1, max_length=500)
 
@@ -103,7 +190,7 @@ class TimelineEvent(BaseModel):
 
 
 class MitreMapping(BaseModel):
-    """MITRE ATT&CK technique attribution grounded to a retrieved RAG chunk."""
+    """MITRE ATT&CK technique attribution validated against local catalogue or RAG."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -112,7 +199,7 @@ class MitreMapping(BaseModel):
     tactic: str = Field(min_length=1, max_length=128)
     confidence: float = Field(ge=0.0, le=1.0)
     evidence_refs: list[str] = Field(default_factory=list)
-    rag_chunk_id: str = Field(min_length=1, max_length=128)
+    rag_chunk_id: str | None = Field(default=None, max_length=128)
 
 
 class CVECorrelation(BaseModel):
@@ -136,11 +223,15 @@ class ThreatAnalysisOutput(BaseModel):
     severity: InvestigationSeverity
     confidence: float = Field(ge=0.0, le=1.0)
     executive_summary: str = Field(min_length=1, max_length=2500)
+    observed_evidence: list[EvidenceClaim] = Field(default_factory=list)
+    inferred_conclusions: list[InferredConclusion] = Field(default_factory=list)
     attack_timeline: list[TimelineEvent] = Field(default_factory=list)
     mitre_mappings: list[MitreMapping] = Field(default_factory=list)
     cve_correlations: list[CVECorrelation] = Field(default_factory=list)
     cited_ioc_ids: list[str] = Field(default_factory=list)
     conflicting_signals: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    unresolved_questions: list[str] = Field(default_factory=list)
 
 
 class ActionStep(BaseModel):
@@ -185,6 +276,7 @@ class VerificationDiff(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ungrounded_ioc_ids: list[str] = Field(default_factory=list)
+    ungrounded_evidence_refs: list[str] = Field(default_factory=list)
     ungrounded_mitre_ids: list[str] = Field(default_factory=list)
     ungrounded_cve_ids: list[str] = Field(default_factory=list)
     ungrounded_chunk_ids: list[str] = Field(default_factory=list)
@@ -214,12 +306,21 @@ class FinalInvestigationReport(BaseModel):
     severity: InvestigationSeverity
     confidence: float = Field(ge=0.0, le=1.0)
     executive_summary: str
+    observed_evidence: list[EvidenceClaim] = Field(default_factory=list)
+    inferred_conclusions: list[InferredConclusion] = Field(default_factory=list)
+    evidence_items: list[EvidenceItem] = Field(default_factory=list)
+    provenance: list[EvidenceProvenance] = Field(default_factory=list)
+    allowlist_match: AllowlistMatch | None = None
+    allowlist_conflicts: list[AllowlistConflict] = Field(default_factory=list)
+    soc_context: SocContextResult | None = None
     mitre_mappings: list[MitreMapping] = Field(default_factory=list)
     cve_correlations: list[CVECorrelation] = Field(default_factory=list)
     ioc_enrichments: list[IOCEnrichmentResult] = Field(default_factory=list)
     remediation_plan: RemediationPlanOutput | None = None
     analyst_decision: AnalystDecision | None = None
     verification_status: Literal["verified", "degraded"] = "verified"
+    limitations: list[str] = Field(default_factory=list)
+    unresolved_questions: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     markdown_report: str = Field(default="")
     generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

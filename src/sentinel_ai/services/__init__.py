@@ -5,9 +5,15 @@ from sentinel_ai.services.alert_ingestion import (
     AlertSubmissionResult,
     IdempotencyConflictError,
 )
+from sentinel_ai.services.investigation_runner import (
+    InvestigationRunnerService,
+    InvestigationRunOutcome,
+)
 
 __all__ = [
     "AlertIngestionService",
     "AlertSubmissionResult",
     "IdempotencyConflictError",
+    "InvestigationRunOutcome",
+    "InvestigationRunnerService",
 ]

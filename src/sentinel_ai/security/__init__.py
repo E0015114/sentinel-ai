@@ -17,6 +17,16 @@ from sentinel_ai.security.ioc_validator import (
     validate_outbound_vendor_url,
     validate_public_ioc,
 )
+from sentinel_ai.security.mitre_validator import (
+    DEFAULT_MITRE_CATALOG_PATH,
+    MitreCatalog,
+    MitreCatalogMetadata,
+    MitreTechniqueEntry,
+    MitreValidationResult,
+    get_default_mitre_catalog,
+    load_mitre_catalog,
+    normalize_tactic,
+)
 from sentinel_ai.security.prompt_guard import (
     InjectionScanResult,
     UntrustedDataBlock,
@@ -36,8 +46,13 @@ from sentinel_ai.security.sigma_validator import (
 
 __all__ = [
     "DEFAULT_INTERNAL_DOMAINS",
+    "DEFAULT_MITRE_CATALOG_PATH",
     "GENESIS_HASH",
     "InjectionScanResult",
+    "MitreCatalog",
+    "MitreCatalogMetadata",
+    "MitreTechniqueEntry",
+    "MitreValidationResult",
     "RedactionMap",
     "RedactionResult",
     "Redactor",
@@ -50,6 +65,9 @@ __all__ = [
     "compute_event_hash",
     "defang_ioc",
     "detect_prompt_injection",
+    "get_default_mitre_catalog",
+    "load_mitre_catalog",
+    "normalize_tactic",
     "refang_text",
     "validate_outbound_vendor_url",
     "validate_public_ioc",

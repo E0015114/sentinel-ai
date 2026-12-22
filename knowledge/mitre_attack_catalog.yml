@@ -1,0 +1,214 @@
+# Curated local MITRE ATT&CK Enterprise reference catalogue for Phase 3 validation.
+# IMPORTANT: This catalogue is a curated subset of high-signal SOC techniques and is
+# NOT comprehensive. Do not claim full MITRE ATT&CK coverage based on this file.
+# Full MITRE ATT&CK Enterprise STIX 2.1 ingestion and hybrid RAG retrieval are deferred to Phase 4.
+
+metadata:
+  catalog_version: "1.0.0"
+  attack_domain: "enterprise-attack"
+  attack_version: "16.1"
+  source: "MITRE ATT&CK Enterprise Matrix (https://attack.mitre.org/versions/v16/)"
+  updated_at: "2026-12-22"
+  is_comprehensive: false
+  scope_note: >-
+    Curated subset of high-signal SOC techniques for deterministic Phase 3 technique ID,
+    canonical name, and tactic relationship validation. Not comprehensive; full ATT&CK
+    STIX RAG ingestion is deferred to Phase 4.
+
+techniques:
+  # --- Initial Access ---
+  - technique_id: "T1190"
+    name: "Exploit Public-Facing Application"
+    tactics: ["initial-access"]
+  - technique_id: "T1133"
+    name: "External Remote Services"
+    tactics: ["initial-access", "persistence"]
+  - technique_id: "T1566"
+    name: "Phishing"
+    tactics: ["initial-access"]
+  - technique_id: "T1566.001"
+    name: "Spearphishing Attachment"
+    tactics: ["initial-access"]
+  - technique_id: "T1566.002"
+    name: "Spearphishing Link"
+    tactics: ["initial-access"]
+  - technique_id: "T1078"
+    name: "Valid Accounts"
+    tactics: ["defense-evasion", "persistence", "privilege-escalation", "initial-access"]
+
+  # --- Execution ---
+  - technique_id: "T1059"
+    name: "Command and Scripting Interpreter"
+    tactics: ["execution"]
+  - technique_id: "T1059.001"
+    name: "PowerShell"
+    tactics: ["execution"]
+  - technique_id: "T1059.003"
+    name: "Windows Command Shell"
+    tactics: ["execution"]
+  - technique_id: "T1059.004"
+    name: "Unix Shell"
+    tactics: ["execution"]
+  - technique_id: "T1059.005"
+    name: "Visual Basic"
+    tactics: ["execution"]
+  - technique_id: "T1059.007"
+    name: "JavaScript"
+    tactics: ["execution"]
+  - technique_id: "T1204"
+    name: "User Execution"
+    tactics: ["execution"]
+  - technique_id: "T1204.001"
+    name: "Malicious Link"
+    tactics: ["execution"]
+  - technique_id: "T1204.002"
+    name: "Malicious File"
+    tactics: ["execution"]
+  - technique_id: "T1569.002"
+    name: "Service Execution"
+    tactics: ["execution"]
+  - technique_id: "T1047"
+    name: "Windows Management Instrumentation"
+    tactics: ["execution"]
+
+  # --- Persistence ---
+  - technique_id: "T1053.005"
+    name: "Scheduled Task"
+    tactics: ["execution", "persistence", "privilege-escalation"]
+  - technique_id: "T1547.001"
+    name: "Registry Run Keys / Startup Folder"
+    tactics: ["persistence", "privilege-escalation"]
+  - technique_id: "T1543.003"
+    name: "Windows Service"
+    tactics: ["persistence", "privilege-escalation"]
+  - technique_id: "T1136.001"
+    name: "Local Account"
+    tactics: ["persistence"]
+  - technique_id: "T1505.003"
+    name: "Web Shell"
+    tactics: ["persistence"]
+
+  # --- Defense Evasion ---
+  - technique_id: "T1027"
+    name: "Obfuscated Files or Information"
+    tactics: ["defense-evasion"]
+  - technique_id: "T1140"
+    name: "Deobfuscate/Decode Files or Information"
+    tactics: ["defense-evasion"]
+  - technique_id: "T1218.005"
+    name: "Mshta"
+    tactics: ["defense-evasion"]
+  - technique_id: "T1218.010"
+    name: "Regsvr32"
+    tactics: ["defense-evasion"]
+  - technique_id: "T1218.011"
+    name: "Rundll32"
+    tactics: ["defense-evasion"]
+  - technique_id: "T1055"
+    name: "Process Injection"
+    tactics: ["defense-evasion", "privilege-escalation"]
+  - technique_id: "T1070.001"
+    name: "Clear Windows Event Logs"
+    tactics: ["defense-evasion"]
+  - technique_id: "T1562.001"
+    name: "Disable or Modify Tools"
+    tactics: ["defense-evasion"]
+
+  # --- Credential Access ---
+  - technique_id: "T1110"
+    name: "Brute Force"
+    tactics: ["credential-access"]
+  - technique_id: "T1110.001"
+    name: "Password Guessing"
+    tactics: ["credential-access"]
+  - technique_id: "T1110.003"
+    name: "Password Spraying"
+    tactics: ["credential-access"]
+  - technique_id: "T1558.003"
+    name: "Kerberoasting"
+    tactics: ["credential-access"]
+  - technique_id: "T1558.004"
+    name: "AS-REP Roasting"
+    tactics: ["credential-access"]
+  - technique_id: "T1003"
+    name: "OS Credential Dumping"
+    tactics: ["credential-access"]
+  - technique_id: "T1003.001"
+    name: "LSASS Memory"
+    tactics: ["credential-access"]
+  - technique_id: "T1003.003"
+    name: "NTDS"
+    tactics: ["credential-access"]
+
+  # --- Discovery ---
+  - technique_id: "T1087"
+    name: "Account Discovery"
+    tactics: ["discovery"]
+  - technique_id: "T1082"
+    name: "System Information Discovery"
+    tactics: ["discovery"]
+  - technique_id: "T1046"
+    name: "Network Service Discovery"
+    tactics: ["discovery"]
+  - technique_id: "T1018"
+    name: "Remote System Discovery"
+    tactics: ["discovery"]
+
+  # --- Lateral Movement ---
+  - technique_id: "T1021"
+    name: "Remote Services"
+    tactics: ["lateral-movement"]
+  - technique_id: "T1021.001"
+    name: "Remote Desktop Protocol"
+    tactics: ["lateral-movement"]
+  - technique_id: "T1021.002"
+    name: "SMB/Windows Admin Shares"
+    tactics: ["lateral-movement"]
+  - technique_id: "T1021.004"
+    name: "SSH"
+    tactics: ["lateral-movement"]
+  - technique_id: "T1021.006"
+    name: "Windows Remote Management"
+    tactics: ["lateral-movement"]
+
+  # --- Command and Control ---
+  - technique_id: "T1071"
+    name: "Application Layer Protocol"
+    tactics: ["command-and-control"]
+  - technique_id: "T1071.001"
+    name: "Web Protocols"
+    tactics: ["command-and-control"]
+  - technique_id: "T1071.004"
+    name: "DNS"
+    tactics: ["command-and-control"]
+  - technique_id: "T1105"
+    name: "Ingress Tool Transfer"
+    tactics: ["command-and-control"]
+  - technique_id: "T1573"
+    name: "Encrypted Channel"
+    tactics: ["command-and-control"]
+  - technique_id: "T1090"
+    name: "Proxy"
+    tactics: ["command-and-control"]
+
+  # --- Exfiltration ---
+  - technique_id: "T1041"
+    name: "Exfiltration Over C2 Channel"
+    tactics: ["exfiltration"]
+  - technique_id: "T1048"
+    name: "Exfiltration Over Alternative Protocol"
+    tactics: ["exfiltration"]
+  - technique_id: "T1567"
+    name: "Exfiltration Over Web Service"
+    tactics: ["exfiltration"]
+
+  # --- Impact ---
+  - technique_id: "T1486"
+    name: "Data Encrypted for Impact"
+    tactics: ["impact"]
+  - technique_id: "T1490"
+    name: "Inhibit System Recovery"
+    tactics: ["impact"]
+  - technique_id: "T1489"
+    name: "Service Stop"
+    tactics: ["impact"]
