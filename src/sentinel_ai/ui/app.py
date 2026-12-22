@@ -16,6 +16,7 @@ from sentinel_ai.ui.api_client import APIConnectionError, APIProblemError
 from sentinel_ai.ui.views.approvals import render_approvals_queue_view
 from sentinel_ai.ui.views.common import get_api_client, navigate_to, render_api_error
 from sentinel_ai.ui.views.dashboard import render_dashboard_view
+from sentinel_ai.ui.views.investigation import render_investigation_workspace
 from sentinel_ai.ui.views.submit_alert import render_submit_alert_view
 
 _VALID_VIEWS = ("dashboard", "submit", "approvals", "investigation")
@@ -206,13 +207,10 @@ def main() -> None:
         render_approvals_queue_view(auth)
     elif active_view == "investigation":
         selected_inv = st.session_state.get("selected_investigation_id")
-        st.header("Investigation Workspace")
         if selected_inv:
-            st.info(
-                f"Selected investigation `{selected_inv}`. "
-                "Live SSE workspace & HITL panel are wired in Stage 5."
-            )
+            render_investigation_workspace(auth, str(selected_inv))
         else:
+            st.header("Investigation Workspace")
             st.info("Select an investigation from the SOC Dashboard or Pending Approvals queue.")
 
 
