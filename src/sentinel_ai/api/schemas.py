@@ -11,14 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sentinel_ai.domain.schemas.alert import CanonicalAlert, SeverityLevel, SourceSystem
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord, InvestigationStatus
 
-Phase1InvestigationStatus = Literal[
-    "queued",
-    "running",
-    "awaiting_approval",
-    "completed",
-    "failed",
-]
-
 
 class HealthStatusResponse(BaseModel):
     """Liveness probe response."""

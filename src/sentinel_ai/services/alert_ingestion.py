@@ -9,12 +9,20 @@ from sqlalchemy.exc import IntegrityError
 
 from sentinel_ai.config.logging import get_logger
 from sentinel_ai.config.settings import Settings
+from sentinel_ai.domain.exceptions import SentinelError
 from sentinel_ai.domain.ports.repositories import AlertRepository, InvestigationRepository
 from sentinel_ai.domain.schemas.alert import CanonicalAlert, RawAlertEnvelope
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord
 from sentinel_ai.orchestration.normalizers import NormalizerRegistry
 
 logger = get_logger(__name__)
+
+
+class IdempotencyConflictError(SentinelError):
+    """Raised when an Idempotency-Key is reused for a different alert."""
+
+    error_code = "ERR_IDEMPOTENCY_CONFLICT"
+    http_status = 409
 
 
 class TransactionBoundary(Protocol):
@@ -149,6 +157,19 @@ class AlertIngestionService:
         )
         if existing_alert is None:
             return None
+
+        if (
+            existing_alert.source_system != source_system
+            or existing_alert.external_alert_id != external_alert_id
+        ):
+            raise IdempotencyConflictError(
+                "Idempotency-Key was already used for a different alert",
+                details={
+                    "idempotency_key": idempotency_key,
+                    "existing_source_system": existing_alert.source_system,
+                    "existing_external_alert_id": existing_alert.external_alert_id,
+                },
+            )
 
         existing_inv = await self._investigation_repo.get_by_alert_id(existing_alert.alert_id)
         if existing_inv is None:

@@ -54,7 +54,7 @@ All protected endpoints require the `X-API-Key` header and return RFC 7807 `appl
 | `POST /api/v1/alerts` | `siem_ingestor`, `soc_analyst`, `soc_lead`, `admin` | Validates `RawAlertEnvelope`, normalizes to `CanonicalAlert`, persists alert + queued investigation, returns unique `investigation_id` (`202 Accepted`, or `200 OK` with `X-Idempotent-Replay: true` on duplicate). |
 | `GET /api/v1/alerts` | `soc_analyst`, `soc_lead`, `admin` | Lists recently persisted canonical alerts (`?limit=50`). |
 | `GET /api/v1/alerts/{alert_id}` | `soc_analyst`, `soc_lead`, `admin` | Retrieves a persisted `CanonicalAlert` by UUID. |
-| `GET /api/v1/investigations` | `soc_analyst`, `soc_lead`, `admin` | Lists investigations, optionally filtered by `?status=queued\|running\|awaiting_approval\|completed\|failed`. |
+| `GET /api/v1/investigations` | `soc_analyst`, `soc_lead`, `admin` | Lists investigations, optionally filtered by `?status=queued\|running\|awaiting_approval\|completed\|failed_retryable\|failed\|cancelled`. |
 | `GET /api/v1/investigations/{investigation_id}` | `soc_analyst`, `soc_lead`, `admin` | Retrieves a persisted `InvestigationRecord` with status and UTC timestamps. |
 | `GET /api/v1/admin/status` | `admin` | Returns DB readiness, total alert count, and investigation counts grouped by status. |
 

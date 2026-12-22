@@ -133,6 +133,40 @@ async def test_alert_submission_persistence_and_idempotency(client: httpx.AsyncC
     assert admin_res.json()["investigations_by_status"]["queued"] == 1
 
 
+async def test_idempotency_key_conflict_returns_409(client: httpx.AsyncClient) -> None:
+    sample_payload = json.loads(SAMPLE_ALERT_PATH.read_text(encoding="utf-8"))
+    headers = {"X-API-Key": ANALYST_KEY, "Idempotency-Key": "idem-conflict-0001"}
+
+    created = await client.post("/api/v1/alerts", json=sample_payload, headers=headers)
+    assert created.status_code == 202
+
+    # Reusing key with a different external_alert_id -> 409 Conflict
+    diff_ext_id = {**sample_payload, "external_alert_id": "CAN-2026-9999"}
+    conflict_ext = await client.post("/api/v1/alerts", json=diff_ext_id, headers=headers)
+    assert conflict_ext.status_code == 409
+    assert conflict_ext.headers["content-type"].startswith("application/problem+json")
+    assert conflict_ext.json()["error_code"] == "ERR_IDEMPOTENCY_CONFLICT"
+
+    # Reusing key with a different source_system -> 409 Conflict
+    diff_source = {**sample_payload, "source_system": "elastic_ecs"}
+    conflict_src = await client.post("/api/v1/alerts", json=diff_source, headers=headers)
+    assert conflict_src.status_code == 409
+    assert conflict_src.json()["error_code"] == "ERR_IDEMPOTENCY_CONFLICT"
+
+
+async def test_investigation_status_filter_supports_full_domain_enum(
+    client: httpx.AsyncClient,
+) -> None:
+    for status_value in ("failed_retryable", "cancelled"):
+        res = await client.get(
+            "/api/v1/investigations",
+            params={"status": status_value},
+            headers={"X-API-Key": ANALYST_KEY},
+        )
+        assert res.status_code == 200
+        assert res.json() == {"items": [], "count": 0}
+
+
 async def test_invalid_alert_payload_returns_rfc7807_422(client: httpx.AsyncClient) -> None:
     bad_payload = {"source_system": "canonical", "external_alert_id": "BAD-1", "payload": {}}
     res = await client.post(

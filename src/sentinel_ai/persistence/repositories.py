@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinel_ai.domain.exceptions import ResourceNotFoundError
@@ -66,18 +66,29 @@ class SQLAlertRepository:
         external_alert_id: str,
         idempotency_key: str | None = None,
     ) -> CanonicalAlert | None:
-        """Return an existing alert matching (source_system, external_alert_id) or key."""
-        source_match = (AlertORM.source_system == source_system) & (
-            AlertORM.external_alert_id == external_alert_id
+        """Return an existing alert matching idempotency_key or (source_system, external_alert_id).
+
+        Checks idempotency_key first so callers can reliably detect key reuse conflicts
+        even if (source_system, external_alert_id) also matches a different alert.
+        """
+        if idempotency_key:
+            key_stmt = (
+                select(AlertORM).where(AlertORM.idempotency_key == idempotency_key).limit(1)
+            )
+            key_row = (await self._session.execute(key_stmt)).scalar_one_or_none()
+            if key_row is not None:
+                return _alert_from_orm(key_row)
+
+        source_stmt = (
+            select(AlertORM)
+            .where(
+                (AlertORM.source_system == source_system)
+                & (AlertORM.external_alert_id == external_alert_id)
+            )
+            .limit(1)
         )
-        condition = (
-            or_(source_match, AlertORM.idempotency_key == idempotency_key)
-            if idempotency_key
-            else source_match
-        )
-        stmt = select(AlertORM).where(condition).limit(1)
-        row = (await self._session.execute(stmt)).scalar_one_or_none()
-        return _alert_from_orm(row) if row is not None else None
+        source_row = (await self._session.execute(source_stmt)).scalar_one_or_none()
+        return _alert_from_orm(source_row) if source_row is not None else None
 
     async def create(
         self,

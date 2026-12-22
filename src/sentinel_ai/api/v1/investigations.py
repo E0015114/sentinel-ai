@@ -8,10 +8,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 
 from sentinel_ai.api.dependencies import get_investigation_repository, require_roles
-from sentinel_ai.api.schemas import InvestigationListResponse, Phase1InvestigationStatus
+from sentinel_ai.api.schemas import InvestigationListResponse
 from sentinel_ai.domain.exceptions import ResourceNotFoundError
 from sentinel_ai.domain.ports.auth import AuthContext, Role
-from sentinel_ai.domain.schemas.investigation import InvestigationRecord
+from sentinel_ai.domain.schemas.investigation import InvestigationRecord, InvestigationStatus
 from sentinel_ai.persistence.repositories import SQLInvestigationRepository
 
 router = APIRouter(prefix="/investigations", tags=["investigations"])
@@ -29,7 +29,7 @@ async def list_investigations(
     investigation_repo: Annotated[
         SQLInvestigationRepository, Depends(get_investigation_repository)
     ],
-    status: Annotated[Phase1InvestigationStatus | None, Query()] = None,
+    status: Annotated[InvestigationStatus | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> InvestigationListResponse:
     """List persisted investigations, optionally filtered by status."""
