@@ -919,6 +919,20 @@ class SQLAuditRepository:
             for ev in events
         )
 
+    async def has_event_since_last_start(
+        self,
+        *,
+        investigation_id: UUID,
+        event_type: AuditEventType,
+    ) -> bool:
+        """Return True if event_type was already logged since the latest orchestration start."""
+        events = await self.list_events(investigation_id)
+        start_idx = 0
+        for idx, ev in enumerate(events):
+            if ev.event_type == "stage_started" and ev.stage_name == "orchestration":
+                start_idx = idx
+        return any(ev.event_type == event_type for ev in events[start_idx:])
+
     async def list_events(
         self,
         investigation_id: UUID,

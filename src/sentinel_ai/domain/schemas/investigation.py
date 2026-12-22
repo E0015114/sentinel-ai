@@ -342,11 +342,15 @@ class InvestigationRecord(BaseModel):
     active_approval_id: UUID | None = None
     remediation_approval_status: RemediationApprovalStatus = "not_required"
     interrupt_payload: InterruptPayload | None = None
+    last_completed_stage: str | None = None
     canonical_alert: CanonicalAlert | None = None
     triage_result: TriageOutput | None = None
     ioc_enrichments: list[IOCEnrichmentResult] = Field(default_factory=list)
     cve_enrichments: list[CVEEnrichmentResult] = Field(default_factory=list)
     soc_context: SocContextResult | None = None
+    evidence_items: list[EvidenceItem] = Field(default_factory=list)
+    provenance: list[EvidenceProvenance] = Field(default_factory=list)
+    retrieved_knowledge: list[RetrievedChunk] = Field(default_factory=list)
     threat_analysis: ThreatAnalysisOutput | None = None
     remediation_plan: RemediationPlanOutput | None = None
     final_report: FinalInvestigationReport | None = None

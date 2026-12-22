@@ -52,6 +52,7 @@ from sentinel_ai.persistence.repositories import (
 from sentinel_ai.security.audit_chain import verify_audit_chain
 from sentinel_ai.security.redactor import Redactor
 from sentinel_ai.security.sigma_validator import validate_sigma_rule
+from sentinel_ai.services.event_bus import InvestigationEventBus
 from sentinel_ai.services.investigation_runner import (
     InvestigationRunnerService,
     build_completed_investigation_record,
@@ -235,12 +236,20 @@ class ApprovalService:
         settings: Settings,
         db_manager: DatabaseManager,
         runner: InvestigationRunnerService,
+        event_bus: InvestigationEventBus | None = None,
     ) -> None:
         self._settings = settings
         self._db_manager = db_manager
         self._runner = runner
+        self._event_bus = event_bus
         self._inflight_tasks: set[asyncio.Task[Any]] = set()
         self._active_inv_tasks: dict[UUID, asyncio.Task[Any]] = {}
+
+    def _publish_events(self, events: list[AuditEventRecord]) -> None:
+        if self._event_bus is None:
+            return
+        for event in events:
+            self._event_bus.publish(event)
 
     async def drain_inflight_tasks(self, timeout_sec: float = 10.0) -> None:
         """Await any shielded approval resume tasks before application shutdown."""
@@ -715,6 +724,7 @@ class ApprovalService:
         inv_id = claimed_approval.investigation_id
         resolved_at = datetime.now(UTC)
         next_interrupt = extract_interrupt_info(graph_result)
+        committed_events: list[AuditEventRecord] = []
 
         async with self._db_manager.immediate_transaction() as session:
             inv_repo = SQLInvestigationRepository(session)
@@ -747,27 +757,29 @@ class ApprovalService:
                 if claimed_approval.gate_type == "remediation"
                 else "verdict_approval"
             )
-            await audit_repo.append_event(
-                investigation_id=inv_id,
-                event_type="analyst_decision_recorded",
-                stage_name=stage_name,
-                actor_id=resolved_approval.analyst_id or "unknown",
-                payload={
-                    "approval_id": str(resolved_approval.approval_id),
-                    "gate_type": resolved_approval.gate_type,
-                    "actor_role": resolved_approval.analyst_role,
-                    "decision": resolved_approval.decision,
-                    "decided_at": (
-                        resolved_approval.decided_at.isoformat()
-                        if resolved_approval.decided_at
-                        else resolved_at.isoformat()
-                    ),
-                    "resolved_at": resolved_at.isoformat(),
-                    "idempotency_key": resolved_approval.idempotency_key,
-                    "comments": resolved_approval.analyst_notes,
-                    "previous_state": resolved_approval.previous_state,
-                    "updated_state": updated_state,
-                },
+            committed_events.append(
+                await audit_repo.append_event(
+                    investigation_id=inv_id,
+                    event_type="analyst_decision_recorded",
+                    stage_name=stage_name,
+                    actor_id=resolved_approval.analyst_id or "unknown",
+                    payload={
+                        "approval_id": str(resolved_approval.approval_id),
+                        "gate_type": resolved_approval.gate_type,
+                        "actor_role": resolved_approval.analyst_role,
+                        "decision": resolved_approval.decision,
+                        "decided_at": (
+                            resolved_approval.decided_at.isoformat()
+                            if resolved_approval.decided_at
+                            else resolved_at.isoformat()
+                        ),
+                        "resolved_at": resolved_at.isoformat(),
+                        "idempotency_key": resolved_approval.idempotency_key,
+                        "comments": resolved_approval.analyst_notes,
+                        "previous_state": resolved_approval.previous_state,
+                        "updated_state": updated_state,
+                    },
+                )
             )
 
             next_pending_approval: ApprovalRecord | None = None
@@ -797,19 +809,21 @@ class ApprovalService:
                     if next_payload.gate_type == "remediation"
                     else "verdict_approval"
                 )
-                await audit_repo.append_event(
-                    investigation_id=inv_id,
-                    event_type="approval_required",
-                    stage_name=next_stage,
-                    actor_id="system",
-                    payload={
-                        "approval_id": str(next_pending_approval.approval_id),
-                        "gate_type": next_payload.gate_type,
-                        "checkpoint_interrupt_id": next_int_id,
-                        "reason_for_pause": next_payload.reason_for_pause,
-                        "previous_state": {"status": "running"},
-                        "updated_state": next_prev_state,
-                    },
+                committed_events.append(
+                    await audit_repo.append_event(
+                        investigation_id=inv_id,
+                        event_type="approval_required",
+                        stage_name=next_stage,
+                        actor_id="system",
+                        payload={
+                            "approval_id": str(next_pending_approval.approval_id),
+                            "gate_type": next_payload.gate_type,
+                            "checkpoint_interrupt_id": next_int_id,
+                            "reason_for_pause": next_payload.reason_for_pause,
+                            "previous_state": {"status": "running"},
+                            "updated_state": next_prev_state,
+                        },
+                    )
                 )
             else:
                 report: FinalInvestigationReport | None = graph_result.get("final_report")
@@ -824,24 +838,28 @@ class ApprovalService:
                     report=report,
                 )
                 persisted_inv = await inv_repo.update(completed_inv)
-                await audit_repo.append_event(
-                    investigation_id=inv_id,
-                    event_type="investigation_completed",
-                    stage_name="finalize_report"
-                    if resolved_approval.gate_type == "remediation"
-                    else "verify_and_report",
-                    actor_id="system",
-                    payload={
-                        "verdict": persisted_inv.verdict,
-                        "severity": persisted_inv.severity,
-                        "original_model_verdict": report.original_model_verdict,
-                        "original_model_severity": report.original_model_severity,
-                        "verdict_overridden_by_analyst": report.verdict_overridden_by_analyst,
-                        "remediation_approval_status": report.remediation_approval_status,
-                        "rejected_remediation_digest": report.rejected_remediation_digest,
-                        "verification_status": report.verification_status,
-                    },
+                committed_events.append(
+                    await audit_repo.append_event(
+                        investigation_id=inv_id,
+                        event_type="investigation_completed",
+                        stage_name="finalize_report"
+                        if resolved_approval.gate_type == "remediation"
+                        else "verify_and_report",
+                        actor_id="system",
+                        payload={
+                            "verdict": persisted_inv.verdict,
+                            "severity": persisted_inv.severity,
+                            "original_model_verdict": report.original_model_verdict,
+                            "original_model_severity": report.original_model_severity,
+                            "verdict_overridden_by_analyst": report.verdict_overridden_by_analyst,
+                            "remediation_approval_status": report.remediation_approval_status,
+                            "rejected_remediation_digest": report.rejected_remediation_digest,
+                            "verification_status": report.verification_status,
+                        },
+                    )
                 )
+
+        self._publish_events(committed_events)
 
         return ApprovalSubmissionOutcome(
             approval=resolved_approval,
@@ -941,7 +959,9 @@ class ApprovalService:
         reconciled = 0
         for inv_id in target_ids:
             active_task = self._active_inv_tasks.get(inv_id)
-            if active_task is not None and not active_task.done():
+            if (active_task is not None and not active_task.done()) or self._runner.has_active_task(
+                inv_id
+            ):
                 continue
             if await self.reconcile_investigation(inv_id):
                 reconciled += 1
@@ -1120,20 +1140,24 @@ class ApprovalService:
                             report=final_report,
                         )
                     )
-                    await audit_repo.append_event(
+                    if not await audit_repo.has_event_since_last_start(
                         investigation_id=investigation_id,
                         event_type="investigation_completed",
-                        stage_name="finalize_report",
-                        actor_id="system",
-                        payload={
-                            "verdict": final_report.verdict,
-                            "severity": final_report.severity,
-                            "remediation_approval_status": (
-                                final_report.remediation_approval_status
-                            ),
-                            "reconciled": True,
-                        },
-                    )
+                    ):
+                        await audit_repo.append_event(
+                            investigation_id=investigation_id,
+                            event_type="investigation_completed",
+                            stage_name="finalize_report",
+                            actor_id="system",
+                            payload={
+                                "verdict": final_report.verdict,
+                                "severity": final_report.severity,
+                                "remediation_approval_status": (
+                                    final_report.remediation_approval_status
+                                ),
+                                "reconciled": True,
+                            },
+                        )
                     logger.info(
                         "reconciled_crash_window_b2",
                         investigation_id=str(investigation_id),
@@ -1151,16 +1175,20 @@ class ApprovalService:
                         }
                     )
                 )
-                await audit_repo.append_event(
+                if not await audit_repo.has_event_since_last_start(
                     investigation_id=investigation_id,
                     event_type="investigation_failed",
-                    stage_name="orchestration",
-                    actor_id="system",
-                    payload={
-                        "error_code": "ERR_INTERRUPTED_EXECUTION",
-                        "reconciled": True,
-                    },
-                )
+                ):
+                    await audit_repo.append_event(
+                        investigation_id=investigation_id,
+                        event_type="investigation_failed",
+                        stage_name="orchestration",
+                        actor_id="system",
+                        payload={
+                            "error_code": "ERR_INTERRUPTED_EXECUTION",
+                            "reconciled": True,
+                        },
+                    )
                 logger.info(
                     "reconciled_crash_window_b3",
                     investigation_id=str(investigation_id),
@@ -1242,17 +1270,21 @@ class ApprovalService:
                             report=final_report,
                         )
                     )
-                    await audit_repo.append_event(
+                    if not await audit_repo.has_event_since_last_start(
                         investigation_id=investigation_id,
                         event_type="investigation_completed",
-                        stage_name="verify_and_report",
-                        actor_id="system",
-                        payload={
-                            "verdict": final_report.verdict,
-                            "severity": final_report.severity,
-                            "reconciled": True,
-                        },
-                    )
+                    ):
+                        await audit_repo.append_event(
+                            investigation_id=investigation_id,
+                            event_type="investigation_completed",
+                            stage_name="verify_and_report",
+                            actor_id="system",
+                            payload={
+                                "verdict": final_report.verdict,
+                                "severity": final_report.severity,
+                                "reconciled": True,
+                            },
+                        )
                     return True
 
                 # Window D: Crashed mid-execution with no interrupt or final report
@@ -1265,16 +1297,20 @@ class ApprovalService:
                         }
                     )
                 )
-                await audit_repo.append_event(
+                if not await audit_repo.has_event_since_last_start(
                     investigation_id=investigation_id,
                     event_type="investigation_failed",
-                    stage_name="orchestration",
-                    actor_id="system",
-                    payload={
-                        "error_code": "ERR_INTERRUPTED_EXECUTION",
-                        "reconciled": True,
-                    },
-                )
+                ):
+                    await audit_repo.append_event(
+                        investigation_id=investigation_id,
+                        event_type="investigation_failed",
+                        stage_name="orchestration",
+                        actor_id="system",
+                        payload={
+                            "error_code": "ERR_INTERRUPTED_EXECUTION",
+                            "reconciled": True,
+                        },
+                    )
                 logger.info(
                     "reconciled_crash_window_d",
                     investigation_id=str(investigation_id),

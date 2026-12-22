@@ -21,6 +21,7 @@ from sentinel_ai.persistence.repositories import (
 )
 from sentinel_ai.services.alert_ingestion import AlertIngestionService
 from sentinel_ai.services.approval_service import ApprovalService
+from sentinel_ai.services.event_bus import InvestigationEventBus
 from sentinel_ai.services.investigation_runner import InvestigationRunnerService
 
 API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -50,6 +51,11 @@ def get_investigation_runner(request: Request) -> InvestigationRunnerService:
 def get_approval_service(request: Request) -> ApprovalService:
     """Return the ApprovalService bound to app.state."""
     return cast(ApprovalService, request.app.state.approval_service)
+
+
+def get_event_bus(request: Request) -> InvestigationEventBus:
+    """Return the single-worker InvestigationEventBus bound to app.state."""
+    return cast(InvestigationEventBus, request.app.state.event_bus)
 
 
 def get_auth_provider(request: Request) -> AuthProvider:

@@ -16,6 +16,7 @@ from sentinel_ai.api.errors import register_exception_handlers
 from sentinel_ai.api.v1 import v1_router
 from sentinel_ai.config.logging import configure_logging, get_logger
 from sentinel_ai.config.settings import Settings, load_settings
+from sentinel_ai.domain.exceptions import KnowledgeStoreError
 from sentinel_ai.domain.ports.retriever import KnowledgeRetriever
 from sentinel_ai.llm.router import StructuredLLMRunner
 from sentinel_ai.orchestration.mcp_client import MCPTransportMode
@@ -27,7 +28,9 @@ from sentinel_ai.persistence.bootstrap import (
 )
 from sentinel_ai.persistence.checkpointer import create_checkpointer_manager
 from sentinel_ai.persistence.database import create_database_manager
+from sentinel_ai.rag.qdrant_store import QdrantKnowledgeRetriever, create_knowledge_retriever
 from sentinel_ai.services.approval_service import ApprovalService
+from sentinel_ai.services.event_bus import InvestigationEventBus
 from sentinel_ai.services.investigation_runner import InvestigationRunnerService
 
 logger = get_logger(__name__)
@@ -58,6 +61,7 @@ def create_app(
     )
     auth_provider = ApiKeyAuthProvider(resolved_settings)
     normalizer_registry = default_normalizer_registry()
+    event_bus = InvestigationEventBus()
     investigation_runner = InvestigationRunnerService(
         resolved_settings,
         db_manager=db_manager,
@@ -68,15 +72,36 @@ def create_app(
         knowledge_retriever=knowledge_retriever,
         assets_seed_path=assets_seed_path,
         allowlists_path=allowlists_path,
+        event_bus=event_bus,
     )
     approval_service = ApprovalService(
         settings=resolved_settings,
         db_manager=db_manager,
         runner=investigation_runner,
+        event_bus=event_bus,
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        owned_retriever: QdrantKnowledgeRetriever | None = None
+        if knowledge_retriever is None and resolved_settings.sentinel_rag_enabled:
+            try:
+                owned_retriever = create_knowledge_retriever(resolved_settings)
+                investigation_runner.set_knowledge_retriever(owned_retriever)
+                logger.info(
+                    "rag_retriever_initialized",
+                    qdrant_mode=resolved_settings.sentinel_qdrant_mode,
+                    qdrant_path=resolved_settings.sentinel_qdrant_path,
+                )
+            except (KnowledgeStoreError, OSError, Exception) as exc:
+                owned_retriever = None
+                investigation_runner.set_knowledge_retriever(None)
+                logger.warning(
+                    "rag_retriever_unavailable",
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+
         await initialize_soc_database(db_manager, assets_seed_path=assets_seed_path)
         await checkpointer_manager.initialize()
         reconciled = await approval_service.reconcile_inflight_approvals()
@@ -86,16 +111,32 @@ def create_app(
             environment=resolved_settings.sentinel_env,
             deployment_mode=resolved_settings.sentinel_deployment_mode,
             hitl_enabled=resolved_settings.sentinel_hitl_enabled,
+            rag_active=investigation_runner.knowledge_retriever is not None,
             reconciled_approvals=reconciled,
         )
         try:
             yield
         finally:
+            event_bus.shutdown()
             await approval_service.drain_inflight_tasks()
             await investigation_runner.drain_inflight_tasks()
+            try:
+                shutdown_reconciled = await approval_service.reconcile_inflight_approvals()
+            except Exception as exc:
+                shutdown_reconciled = 0
+                logger.warning(
+                    "shutdown_reconciliation_failed",
+                    error_type=type(exc).__name__,
+                )
+            if owned_retriever is not None:
+                owned_retriever.close()
+                investigation_runner.set_knowledge_retriever(None)
             await checkpointer_manager.close()
             await db_manager.dispose()
-            logger.info("sentinel_api_stopped")
+            logger.info(
+                "sentinel_api_stopped",
+                shutdown_reconciled=shutdown_reconciled,
+            )
 
     app = FastAPI(
         title="SentinelAI API",
@@ -109,6 +150,7 @@ def create_app(
     app.state.checkpointer_manager = checkpointer_manager
     app.state.auth_provider = auth_provider
     app.state.normalizer_registry = normalizer_registry
+    app.state.event_bus = event_bus
     app.state.investigation_runner = investigation_runner
     app.state.approval_service = approval_service
 

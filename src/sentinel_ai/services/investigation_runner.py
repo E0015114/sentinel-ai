@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -27,6 +27,7 @@ from sentinel_ai.domain.exceptions import (
 from sentinel_ai.domain.ports.retriever import KnowledgeRetriever
 from sentinel_ai.domain.schemas.alert import CanonicalAlert, RawAlertEnvelope
 from sentinel_ai.domain.schemas.approval import ApprovalRecord, InterruptPayload
+from sentinel_ai.domain.schemas.audit import AuditEventRecord
 from sentinel_ai.domain.schemas.investigation import (
     BudgetUsage,
     FinalInvestigationReport,
@@ -55,8 +56,20 @@ from sentinel_ai.persistence.repositories import (
 from sentinel_ai.security.mitre_validator import MitreCatalog, get_default_mitre_catalog
 from sentinel_ai.security.redactor import Redactor
 from sentinel_ai.services.alert_ingestion import AlertIngestionService
+from sentinel_ai.services.event_bus import InvestigationEventBus
 
 logger = get_logger(__name__)
+
+RetryMode = Literal["initial", "fresh_reset", "checkpoint_resume"]
+
+
+@dataclass(frozen=True)
+class InvestigationStartOutcome:
+    """Result of asynchronously starting a queued/retryable investigation."""
+
+    record: InvestigationRecord
+    correlation_id: str
+    retry_mode: RetryMode = "initial"
 
 
 @dataclass(frozen=True)
@@ -68,6 +81,108 @@ class InvestigationRunOutcome:
     report: FinalInvestigationReport | None
     correlation_id: str
     pending_approval: ApprovalRecord | None = None
+
+
+def _scrub_summary_str(value: str) -> str:
+    scrubbed, _ = Redactor.scrub_secrets_only(value)
+    return scrubbed
+
+
+def _summarize_stage_update(
+    stage_name: str,
+    delta: Any,
+    *,
+    correlation_id: str,
+) -> dict[str, Any]:
+    """Build a concise, redacted audit/SSE summary payload for a completed graph node.
+
+    Never includes complete internal graph state, raw SIEM payloads, secrets, or RedactionMap.
+    """
+    summary: dict[str, Any] = {
+        "stage": stage_name,
+        "correlation_id": correlation_id,
+    }
+    if not isinstance(delta, dict):
+        return summary
+
+    if stage_name == "triage":
+        triage = delta.get("triage_result")
+        allowlist = delta.get("allowlist_match")
+        if triage is not None:
+            summary["alert_category"] = str(getattr(triage, "alert_category", ""))
+            summary["initial_severity"] = str(getattr(triage, "initial_severity", ""))
+            summary["investigation_scope"] = str(getattr(triage, "investigation_scope", ""))
+            summary["fast_path_close"] = bool(getattr(triage, "fast_path_close", False))
+        summary["allowlist_matched"] = bool(getattr(allowlist, "matched", False))
+        summary["prompt_injection_detected"] = bool(delta.get("prompt_injection_detected", False))
+    elif stage_name == "enrich_threat_intel":
+        iocs = delta.get("ioc_enrichments") or []
+        summary["ioc_enriched_count"] = len(iocs)
+        summary["ti_degraded"] = bool(delta.get("ti_degraded", False))
+        summary["warning_count"] = len(delta.get("warnings") or [])
+    elif stage_name == "enrich_soc_context":
+        soc = delta.get("soc_context")
+        if soc is not None:
+            summary["asset_criticality"] = str(getattr(soc, "asset_criticality", "medium"))
+            summary["recent_alert_count_24h"] = int(getattr(soc, "recent_alert_count_24h", 0))
+        summary["soc_degraded"] = bool(delta.get("soc_degraded", False))
+        summary["warning_count"] = len(delta.get("warnings") or [])
+    elif stage_name == "threat_analysis":
+        analysis = delta.get("threat_analysis")
+        if analysis is not None:
+            summary["verdict"] = str(getattr(analysis, "verdict", ""))
+            summary["severity"] = str(getattr(analysis, "severity", ""))
+            summary["confidence"] = round(float(getattr(analysis, "confidence", 0.0)), 4)
+            summary["mitre_count"] = len(getattr(analysis, "mitre_mappings", []) or [])
+            summary["cve_count"] = len(getattr(analysis, "cve_correlations", []) or [])
+        summary["rag_chunk_count"] = len(delta.get("rag_evidence") or [])
+        summary["rag_degraded"] = bool(delta.get("rag_degraded", False))
+    elif stage_name == "verdict_approval":
+        decision = delta.get("verdict_decision")
+        if delta.get("effective_verdict") is not None:
+            summary["effective_verdict"] = str(delta["effective_verdict"])
+        if delta.get("effective_severity") is not None:
+            summary["effective_severity"] = str(delta["effective_severity"])
+        summary["hitl_required"] = bool(delta.get("hitl_required", False))
+        if decision is not None:
+            summary["decision"] = str(getattr(decision, "decision", ""))
+    elif stage_name == "remediation":
+        plan = delta.get("remediation_plan")
+        if plan is not None:
+            summary["containment_count"] = len(getattr(plan, "containment_steps", []) or [])
+            summary["eradication_count"] = len(
+                getattr(plan, "eradication_recovery_steps", []) or []
+            )
+            summary["sigma_count"] = len(getattr(plan, "sigma_rules", []) or [])
+        summary["rag_chunk_count"] = len(delta.get("rag_evidence") or [])
+    elif stage_name == "verify_and_report":
+        verification = delta.get("verification_result")
+        if verification is not None:
+            summary["verification_status"] = str(getattr(verification, "status", ""))
+            summary["verification_passed"] = bool(getattr(verification, "passed", False))
+            summary["stripped_count"] = len(getattr(verification, "stripped_items", []) or [])
+        summary["has_final_report"] = delta.get("final_report") is not None
+    elif stage_name == "remediation_approval":
+        decision = delta.get("remediation_decision")
+        summary["remediation_approval_status"] = str(
+            delta.get("remediation_approval_status", "not_required")
+        )
+        if decision is not None:
+            summary["decision"] = str(getattr(decision, "decision", ""))
+    elif stage_name == "finalize_report":
+        report = delta.get("final_report")
+        if report is not None:
+            summary["verdict"] = str(getattr(report, "verdict", ""))
+            summary["severity"] = str(getattr(report, "severity", ""))
+            summary["remediation_approval_status"] = str(
+                getattr(report, "remediation_approval_status", "not_required")
+            )
+        summary["has_final_report"] = report is not None
+
+    return {
+        key: _scrub_summary_str(val) if isinstance(val, str) else val
+        for key, val in summary.items()
+    }
 
 
 def extract_interrupt_info(result: dict[str, Any]) -> tuple[str, InterruptPayload] | None:
@@ -137,6 +252,7 @@ def build_paused_investigation_record(
     state: dict[str, Any],
     payload: InterruptPayload,
     approval: ApprovalRecord,
+    last_completed_stage: str | None = None,
 ) -> InvestigationRecord:
     """Build updated InvestigationRecord snapshot when paused at a HITL gate."""
     hydrated_payload = payload.model_copy(update={"approval_id": approval.approval_id})
@@ -152,6 +268,10 @@ def build_paused_investigation_record(
         if payload.gate_type == "remediation"
         else state.get("remediation_approval_status", "not_required")
     )
+    resolved_stage = (
+        last_completed_stage
+        or ("verify_and_report" if payload.gate_type == "remediation" else "threat_analysis")
+    )
     return record.model_copy(
         update={
             "status": "awaiting_approval",
@@ -162,9 +282,15 @@ def build_paused_investigation_record(
             "active_approval_id": approval.approval_id,
             "remediation_approval_status": rem_status,
             "interrupt_payload": hydrated_payload,
+            "last_completed_stage": resolved_stage,
             "triage_result": state.get("triage_result") or record.triage_result,
             "ioc_enrichments": list(state.get("ioc_enrichments") or record.ioc_enrichments),
             "soc_context": state.get("soc_context") or record.soc_context,
+            "evidence_items": list(state.get("evidence_items") or record.evidence_items),
+            "provenance": list(state.get("provenance_records") or record.provenance),
+            "retrieved_knowledge": list(
+                state.get("rag_evidence") or record.retrieved_knowledge
+            ),
             "threat_analysis": analysis or record.threat_analysis,
             "remediation_plan": (
                 payload.proposed_remediation
@@ -184,8 +310,12 @@ def build_completed_investigation_record(
     *,
     state: dict[str, Any],
     report: FinalInvestigationReport,
+    last_completed_stage: str | None = None,
 ) -> InvestigationRecord:
     """Build updated InvestigationRecord snapshot when workflow reaches END cleanly."""
+    resolved_stage = last_completed_stage or (
+        "finalize_report" if report.remediation_decision is not None else "verify_and_report"
+    )
     return record.model_copy(
         update={
             "status": "completed",
@@ -201,9 +331,13 @@ def build_completed_investigation_record(
             "active_approval_id": None,
             "remediation_approval_status": report.remediation_approval_status,
             "interrupt_payload": None,
+            "last_completed_stage": resolved_stage,
             "triage_result": state.get("triage_result") or record.triage_result,
             "ioc_enrichments": list(report.ioc_enrichments),
             "soc_context": report.soc_context,
+            "evidence_items": list(report.evidence_items),
+            "provenance": list(report.provenance),
+            "retrieved_knowledge": list(report.retrieved_knowledge),
             "threat_analysis": state.get("threat_analysis") or record.threat_analysis,
             "remediation_plan": report.remediation_plan,
             "final_report": report,
@@ -232,6 +366,7 @@ class InvestigationRunnerService:
         knowledge_retriever: KnowledgeRetriever | None = None,
         assets_seed_path: Path | None = DEFAULT_ASSETS_SEED_PATH,
         allowlists_path: Path = DEFAULT_ALLOWLISTS_SEED_PATH,
+        event_bus: InvestigationEventBus | None = None,
     ) -> None:
         self._settings = settings
         self._db_manager = (
@@ -261,7 +396,9 @@ class InvestigationRunnerService:
         self._knowledge_retriever = knowledge_retriever
         self._assets_seed_path = assets_seed_path
         self._allowlists_path = allowlists_path
+        self._event_bus = event_bus
         self._inflight_tasks: set[asyncio.Task[Any]] = set()
+        self._active_inv_tasks: dict[UUID, asyncio.Task[Any]] = {}
 
     @property
     def db_manager(self) -> DatabaseManager:
@@ -277,6 +414,24 @@ class InvestigationRunnerService:
     def hitl_enabled(self) -> bool:
         """Return True if HITL interrupt gates are active for this runner."""
         return self._hitl_enabled
+
+    @property
+    def knowledge_retriever(self) -> KnowledgeRetriever | None:
+        """Return the configured KnowledgeRetriever (or None if RAG is disabled/degraded)."""
+        return self._knowledge_retriever
+
+    def set_knowledge_retriever(self, retriever: KnowledgeRetriever | None) -> None:
+        """Attach or replace the KnowledgeRetriever (used by FastAPI owned-RAG lifespan)."""
+        self._knowledge_retriever = retriever
+
+    def has_active_task(self, investigation_id: UUID) -> bool:
+        """Return True if an active in-process execution task exists for investigation_id."""
+        task = self._active_inv_tasks.get(investigation_id)
+        return task is not None and not task.done()
+
+    def _publish_event(self, event: AuditEventRecord | None) -> None:
+        if event is not None and self._event_bus is not None:
+            self._event_bus.publish(event)
 
     async def ensure_checkpointer(self) -> CheckpointerManager | None:
         """Lazily initialize the CheckpointerManager when present."""
@@ -305,9 +460,30 @@ class InvestigationRunnerService:
         if self._owns_db_manager:
             await self._db_manager.dispose()
 
-    def _track_task(self, task: asyncio.Task[Any]) -> None:
+    def _track_task(
+        self,
+        investigation_id: UUID,
+        task: asyncio.Task[Any],
+        *,
+        consume_background_exceptions: bool = False,
+    ) -> None:
         self._inflight_tasks.add(task)
-        task.add_done_callback(self._inflight_tasks.discard)
+        self._active_inv_tasks[investigation_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            self._inflight_tasks.discard(done_task)
+            if self._active_inv_tasks.get(investigation_id) is done_task:
+                self._active_inv_tasks.pop(investigation_id, None)
+            if consume_background_exceptions and not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.debug(
+                        "background_investigation_task_ended_with_error",
+                        investigation_id=str(investigation_id),
+                        error_type=type(exc).__name__,
+                    )
+
+        task.add_done_callback(_cleanup)
 
     async def run_for_raw_alert(
         self,
@@ -358,22 +534,94 @@ class InvestigationRunnerService:
             restore_internal_entities=restore_internal_entities,
         )
 
-    async def run_for_investigation_id(
+    async def _determine_retry_mode(
+        self,
+        investigation_id: UUID,
+    ) -> RetryMode:
+        """Determine safe retry strategy for a failed_retryable investigation.
+
+        - If an unconsumed HITL interrupt exists in checkpoints.db, refuse fresh retry so
+          reconciliation handles it without bypassing human approval.
+        - If Gate 1 (verdict) was already resolved and the checkpoint has pending downstream
+          nodes (Window B3), resume directly from the saved checkpoint without re-running Gate 1.
+        - Otherwise reset stale partial checkpoints (adelete_thread) and run cleanly from START
+          while reusing cached Threat Intel MCP lookups via SQLiteCacheBackend.
+        """
+        snap = await self.get_checkpoint_snapshot(investigation_id)
+        snap_interrupts = tuple(getattr(snap, "interrupts", ()) or ()) if snap else ()
+        if snap_interrupts:
+            raise InvalidStateTransitionError(
+                f"Investigation '{investigation_id}' has an active HITL checkpoint interrupt "
+                "awaiting reconciliation and cannot be restarted from scratch.",
+                details={"investigation_id": str(investigation_id)},
+            )
+
+        snap_next = tuple(getattr(snap, "next", ()) or ()) if snap else ()
+        snap_values: dict[str, Any] = dict(getattr(snap, "values", {}) or {}) if snap else {}
+        async with self._db_manager.session() as session:
+            approvals = await SQLApprovalRepository(session).list_for_investigation(
+                investigation_id
+            )
+        has_resolved_verdict = any(
+            ap.gate_type == "verdict" and ap.status == "resolved" for ap in approvals
+        )
+        if (
+            has_resolved_verdict
+            and bool(snap_next)
+            and snap_values.get("final_report") is None
+        ):
+            return "checkpoint_resume"
+        return "fresh_reset"
+
+    async def _claim_and_launch(
         self,
         investigation_id: UUID,
         *,
-        actor_id: str = "system",
-        correlation_id: str | None = None,
-        restore_internal_entities: bool = False,
-    ) -> InvestigationRunOutcome:
-        """Execute LangGraph orchestration for an existing queued/retryable investigation."""
+        actor_id: str,
+        correlation_id: str | None,
+        restore_internal_entities: bool,
+        consume_background_exceptions: bool,
+    ) -> tuple[InvestigationRecord, str, RetryMode, asyncio.Task[InvestigationRunOutcome]]:
         await initialize_soc_database(
             self._db_manager,
             assets_seed_path=self._assets_seed_path,
         )
         await self.ensure_checkpointer()
 
+        if self.has_active_task(investigation_id):
+            raise InvalidStateTransitionError(
+                f"Investigation '{investigation_id}' already has an active execution in progress",
+                details={"investigation_id": str(investigation_id), "status": "running"},
+            )
+
+        # Pre-check current status outside write transaction to inspect checkpoints.db safely
+        async with self._db_manager.session() as read_session:
+            pre_record = await SQLInvestigationRepository(read_session).get_by_id(
+                investigation_id
+            )
+        if pre_record is None:
+            raise ResourceNotFoundError(
+                f"Investigation '{investigation_id}' not found",
+                details={"investigation_id": str(investigation_id)},
+            )
+        if pre_record.status not in {"queued", "failed_retryable"}:
+            raise InvalidStateTransitionError(
+                f"Investigation '{investigation_id}' cannot be started from status "
+                f"'{pre_record.status}'",
+                details={
+                    "investigation_id": str(investigation_id),
+                    "status": pre_record.status,
+                },
+            )
+
+        retry_mode: RetryMode = (
+            await self._determine_retry_mode(investigation_id)
+            if pre_record.status == "failed_retryable"
+            else "initial"
+        )
+
         corr_id = correlation_id or str(uuid4())
+        started_event: AuditEventRecord | None = None
         async with self._db_manager.immediate_transaction() as session:
             inv_repo = SQLInvestigationRepository(session)
             alert_repo = SQLAlertRepository(session)
@@ -405,16 +653,18 @@ class InvestigationRunnerService:
 
             previous_status = record.status
             started_at = datetime.now(UTC)
-            running_record = record.model_copy(
-                update={
-                    "status": "running",
-                    "canonical_alert": alert,
-                    "error_code": None,
-                    "started_at": started_at,
-                }
-            )
-            await inv_repo.update(running_record)
-            await audit_repo.append_event(
+            update_fields: dict[str, Any] = {
+                "status": "running",
+                "canonical_alert": alert,
+                "error_code": None,
+                "started_at": started_at,
+                "completed_at": None,
+            }
+            if retry_mode == "fresh_reset":
+                update_fields["last_completed_stage"] = None
+            running_record = record.model_copy(update=update_fields)
+            running_record = await inv_repo.update(running_record)
+            started_event = await audit_repo.append_event(
                 investigation_id=investigation_id,
                 event_type="stage_started",
                 stage_name="orchestration",
@@ -422,10 +672,13 @@ class InvestigationRunnerService:
                 payload={
                     "correlation_id": corr_id,
                     "hitl_enabled": self._hitl_enabled,
+                    "retry_mode": retry_mode,
                     "previous_state": {"status": previous_status},
                     "updated_state": {"status": "running"},
                 },
             )
+
+        self._publish_event(started_event)
 
         # Shield execution + atomic Domain DB commit from HTTP client disconnects
         task = asyncio.create_task(
@@ -434,9 +687,54 @@ class InvestigationRunnerService:
                 alert=alert,
                 correlation_id=corr_id,
                 restore_internal_entities=restore_internal_entities,
+                retry_mode=retry_mode,
             )
         )
-        self._track_task(task)
+        self._track_task(
+            investigation_id,
+            task,
+            consume_background_exceptions=consume_background_exceptions,
+        )
+        return running_record, corr_id, retry_mode, task
+
+    async def start_for_investigation_id(
+        self,
+        investigation_id: UUID,
+        *,
+        actor_id: str = "system",
+        correlation_id: str | None = None,
+        restore_internal_entities: bool = False,
+    ) -> InvestigationStartOutcome:
+        """Claim a queued/retryable investigation and start LangGraph execution asynchronously."""
+        running_record, corr_id, retry_mode, _task = await self._claim_and_launch(
+            investigation_id,
+            actor_id=actor_id,
+            correlation_id=correlation_id,
+            restore_internal_entities=restore_internal_entities,
+            consume_background_exceptions=True,
+        )
+        return InvestigationStartOutcome(
+            record=running_record,
+            correlation_id=corr_id,
+            retry_mode=retry_mode,
+        )
+
+    async def run_for_investigation_id(
+        self,
+        investigation_id: UUID,
+        *,
+        actor_id: str = "system",
+        correlation_id: str | None = None,
+        restore_internal_entities: bool = False,
+    ) -> InvestigationRunOutcome:
+        """Execute LangGraph orchestration for an existing queued/retryable investigation."""
+        _running_record, _corr_id, _retry_mode, task = await self._claim_and_launch(
+            investigation_id,
+            actor_id=actor_id,
+            correlation_id=correlation_id,
+            restore_internal_entities=restore_internal_entities,
+            consume_background_exceptions=False,
+        )
         try:
             return await asyncio.wait_for(
                 asyncio.shield(task),
@@ -449,6 +747,74 @@ class InvestigationRunnerService:
                 "continues safely in the background.",
                 details={"investigation_id": str(investigation_id)},
             ) from exc
+
+    async def _stream_graph(
+        self,
+        *,
+        graph: Any,
+        graph_input: Any,
+        config: dict[str, Any],
+        investigation_id: UUID,
+        correlation_id: str,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Execute LangGraph via astream(stream_mode=['updates', 'values']).
+
+        Verified against langgraph==1.3.5: yields ('updates', {node_name: delta}) on each
+        completed node and ('values', full_state) including '__interrupt__' when paused.
+        Persists concise, redacted stage_completed audit events sequentially and publishes
+        each committed event to the single-worker InvestigationEventBus.
+        """
+        latest_values: dict[str, Any] = {}
+        captured_interrupts: Any = None
+        last_completed_stage: str | None = None
+
+        if not hasattr(graph, "astream"):
+            fallback_result: dict[str, Any] = await asyncio.wait_for(
+                graph.ainvoke(graph_input, config=config),
+                timeout=float(self._settings.sentinel_investigation_timeout_sec),
+            )
+            return dict(fallback_result), None
+
+        async def _consume() -> None:
+            nonlocal latest_values, captured_interrupts, last_completed_stage
+            async for mode, chunk in graph.astream(
+                graph_input,
+                config=config,
+                stream_mode=["updates", "values"],
+            ):
+                if mode == "values" and isinstance(chunk, dict):
+                    latest_values = dict(chunk)
+                    if chunk.get("__interrupt__"):
+                        captured_interrupts = chunk["__interrupt__"]
+                elif mode == "updates" and isinstance(chunk, dict):
+                    if chunk.get("__interrupt__"):
+                        captured_interrupts = chunk["__interrupt__"]
+                    for node_name, node_delta in chunk.items():
+                        if not isinstance(node_name, str) or node_name.startswith("__"):
+                            continue
+                        last_completed_stage = node_name
+                        summary_payload = _summarize_stage_update(
+                            node_name,
+                            node_delta,
+                            correlation_id=correlation_id,
+                        )
+                        async with self._db_manager.immediate_transaction() as session:
+                            audit_ev = await SQLAuditRepository(session).append_event(
+                                investigation_id=investigation_id,
+                                event_type="stage_completed",
+                                stage_name=node_name,
+                                actor_id="system",
+                                payload=summary_payload,
+                            )
+                        self._publish_event(audit_ev)
+
+        await asyncio.wait_for(
+            _consume(),
+            timeout=float(self._settings.sentinel_investigation_timeout_sec),
+        )
+        if captured_interrupts is not None and "__interrupt__" not in latest_values:
+            latest_values["__interrupt__"] = captured_interrupts
+        return latest_values, last_completed_stage
 
     async def resume_graph(
         self,
@@ -493,9 +859,12 @@ class InvestigationRunnerService:
                     "configurable": {"thread_id": str(investigation_id)},
                     "recursion_limit": DEFAULT_RECURSION_LIMIT,
                 }
-                result: dict[str, Any] = await asyncio.wait_for(
-                    graph.ainvoke(Command(resume=resume_value), config=config),
-                    timeout=float(self._settings.sentinel_investigation_timeout_sec),
+                result, _last_stage = await self._stream_graph(
+                    graph=graph,
+                    graph_input=Command(resume=resume_value),
+                    config=config,
+                    investigation_id=investigation_id,
+                    correlation_id=corr_id,
                 )
                 return dict(result)
         finally:
@@ -565,6 +934,7 @@ class InvestigationRunnerService:
         alert: CanonicalAlert,
         correlation_id: str,
         restore_internal_entities: bool,
+        retry_mode: RetryMode = "initial",
     ) -> InvestigationRunOutcome:
         structlog.contextvars.bind_contextvars(
             investigation_id=str(record.investigation_id),
@@ -579,10 +949,13 @@ class InvestigationRunnerService:
                 mcp_transport=self._mcp_transport,
                 hitl_enabled=self._hitl_enabled,
                 restore_internal_entities=restore_internal_entities,
+                retry_mode=retry_mode,
             )
 
             ckpt_mgr = await self.ensure_checkpointer()
             saver = ckpt_mgr.saver if ckpt_mgr is not None else None
+            if retry_mode == "fresh_reset" and saver is not None:
+                await saver.adelete_thread(str(record.investigation_id))
 
             async with InvestigationMCPContext(
                 self._settings,
@@ -646,9 +1019,14 @@ class InvestigationRunnerService:
                 if saver is not None:
                     config["configurable"] = {"thread_id": str(record.investigation_id)}
 
-                final_state = await asyncio.wait_for(
-                    graph.ainvoke(initial_state, config=config),
-                    timeout=float(self._settings.sentinel_investigation_timeout_sec),
+                is_ckpt_resume = retry_mode == "checkpoint_resume" and saver is not None
+                graph_input: Any = None if is_ckpt_resume else initial_state
+                final_state, last_completed_stage = await self._stream_graph(
+                    graph=graph,
+                    graph_input=graph_input,
+                    config=config,
+                    investigation_id=record.investigation_id,
+                    correlation_id=correlation_id,
                 )
 
             # Check if paused at a HITL gate (Tx-Pause: atomic single BEGIN IMMEDIATE commit)
@@ -666,6 +1044,7 @@ class InvestigationRunnerService:
                     previous_verdict=payload.proposed_verdict,
                     previous_severity=payload.proposed_severity,
                 )
+                pause_audit_ev: AuditEventRecord | None = None
                 async with self._db_manager.immediate_transaction() as session:
                     approval_repo = SQLApprovalRepository(session)
                     inv_repo = SQLInvestigationRepository(session)
@@ -677,6 +1056,7 @@ class InvestigationRunnerService:
                         state=final_state,
                         payload=payload,
                         approval=created_approval,
+                        last_completed_stage=last_completed_stage,
                     )
                     persisted = await inv_repo.update(paused_inv)
                     stage = (
@@ -684,7 +1064,7 @@ class InvestigationRunnerService:
                         if payload.gate_type == "remediation"
                         else "verdict_approval"
                     )
-                    await audit_repo.append_event(
+                    pause_audit_ev = await audit_repo.append_event(
                         investigation_id=record.investigation_id,
                         event_type="approval_required",
                         stage_name=stage,
@@ -698,6 +1078,7 @@ class InvestigationRunnerService:
                             "updated_state": prev_state,
                         },
                     )
+                self._publish_event(pause_audit_ev)
 
                 logger.info(
                     "investigation_paused_for_approval",
@@ -726,12 +1107,14 @@ class InvestigationRunnerService:
                 record,
                 state=final_state,
                 report=report,
+                last_completed_stage=last_completed_stage,
             )
+            completed_audit_ev: AuditEventRecord | None = None
             async with self._db_manager.immediate_transaction() as session:
                 inv_repo = SQLInvestigationRepository(session)
                 audit_repo = SQLAuditRepository(session)
                 persisted = await inv_repo.update(completed_record)
-                await audit_repo.append_event(
+                completed_audit_ev = await audit_repo.append_event(
                     investigation_id=record.investigation_id,
                     event_type="investigation_completed",
                     stage_name="verify_and_report",
@@ -746,6 +1129,7 @@ class InvestigationRunnerService:
                         "total_tokens": persisted.budget_usage.total_tokens,
                     },
                 )
+            self._publish_event(completed_audit_ev)
 
             logger.info(
                 "investigation_execution_completed",
@@ -784,11 +1168,12 @@ class InvestigationRunnerService:
                     "completed_at": datetime.now(UTC),
                 }
             )
+            failed_audit_ev: AuditEventRecord | None = None
             async with self._db_manager.immediate_transaction() as session:
                 inv_repo = SQLInvestigationRepository(session)
                 audit_repo = SQLAuditRepository(session)
                 await inv_repo.update(failed_record)
-                await audit_repo.append_event(
+                failed_audit_ev = await audit_repo.append_event(
                     investigation_id=record.investigation_id,
                     event_type="investigation_failed",
                     stage_name="orchestration",
@@ -799,6 +1184,7 @@ class InvestigationRunnerService:
                         "error_type": type(exc).__name__,
                     },
                 )
+            self._publish_event(failed_audit_ev)
 
             logger.error(
                 "investigation_execution_failed",
