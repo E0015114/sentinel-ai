@@ -21,7 +21,7 @@ from sentinel_ai.domain.schemas.approval import (
     OverrideVerdictType,
     RemediationDecisionType,
 )
-from sentinel_ai.domain.schemas.audit import AuditEventRecord
+from sentinel_ai.domain.schemas.audit import AuditEventRecord, AuditEventType
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord, InvestigationStatus
 from sentinel_ai.domain.schemas.remediation import RemediationPlanOutput
 
@@ -281,6 +281,26 @@ class SampleAlertListResponse(BaseModel):
     count: int = Field(ge=0)
 
 
+ProgressSummaryValue = str | int | float | bool
+
+
+class InvestigationProgressEvent(BaseModel):
+    """Allowlisted, secret-scrubbed progress event emitted over SSE and /events JSON fallback.
+
+    Excludes analyst comments, full previous/updated state, approval identifiers/metadata,
+    and hash-chain fields (which remain exclusively on the authenticated /audit endpoint).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    seq_id: int = Field(ge=1)
+    event_type: AuditEventType
+    stage_name: str = Field(min_length=1, max_length=64)
+    created_at: datetime
+    summary: dict[str, ProgressSummaryValue] = Field(default_factory=dict)
+
+
 class InvestigationEventsBatchResponse(BaseModel):
     """JSON fallback response for GET /api/v1/investigations/{id}/events."""
 
@@ -289,5 +309,5 @@ class InvestigationEventsBatchResponse(BaseModel):
     investigation_id: UUID
     status: InvestigationStatus
     last_seq: int = Field(ge=0)
-    items: list[AuditEventRecord]
+    items: list[InvestigationProgressEvent]
     count: int = Field(ge=0)

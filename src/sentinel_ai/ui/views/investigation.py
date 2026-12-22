@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import streamlit as st
 
 from sentinel_ai.api.schemas import AuthMeResponse
@@ -15,6 +17,7 @@ from sentinel_ai.domain.schemas.investigation import (
 from sentinel_ai.ui.api_client import APIConnectionError, APIProblemError
 from sentinel_ai.ui.models import (
     PIPELINE_STAGES,
+    ProgressOrAuditEvent,
     derive_completed_stages,
     format_confidence,
     format_status,
@@ -29,7 +32,7 @@ from sentinel_ai.ui.views.hitl_panel import render_active_hitl_gate, render_appr
 
 def _render_stage_progress(
     record: InvestigationRecord,
-    events: list[AuditEventRecord],
+    events: Sequence[ProgressOrAuditEvent],
 ) -> None:
     """Render completed stages honestly alongside authoritative workflow status."""
     completed = derive_completed_stages(events)
@@ -66,7 +69,7 @@ def _render_stage_progress(
             col.caption(stage.description)
 
 
-def _render_event_feed(events: list[AuditEventRecord]) -> None:
+def _render_event_feed(events: Sequence[ProgressOrAuditEvent]) -> None:
     if not events:
         st.caption("No events recorded yet.")
         return
@@ -82,7 +85,7 @@ def _render_event_feed(events: list[AuditEventRecord]) -> None:
 def _render_live_sse_monitor(
     investigation_id: str,
     record: InvestigationRecord,
-    initial_events: list[AuditEventRecord],
+    initial_events: Sequence[ProgressOrAuditEvent],
 ) -> None:
     """Isolated fragment consuming SSE events with Last-Event-ID reconnect and refresh recovery."""
     st.subheader("Live Investigation Progress")
@@ -90,7 +93,7 @@ def _render_live_sse_monitor(
     reconnect_box = st.empty()
     feed_box = st.empty()
 
-    events = list(initial_events)
+    events: list[ProgressOrAuditEvent] = list(initial_events)
     with progress_box.container():
         _render_stage_progress(record, events)
     with feed_box.container():

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from sentinel_ai.api.schemas import InvestigationProgressEvent
 from sentinel_ai.domain.schemas.audit import AuditEventRecord
+
+ProgressOrAuditEvent = AuditEventRecord | InvestigationProgressEvent
 
 
 @dataclass(frozen=True)
@@ -143,12 +147,14 @@ def format_status(value: str | None) -> str:
     return STATUS_LABELS.get(value, value.replace("_", " ").title())
 
 
-def derive_completed_stages(events: list[AuditEventRecord]) -> dict[str, AuditEventRecord]:
-    """Map pipeline stage keys strictly from persisted completion/decision audit events.
+def derive_completed_stages(
+    events: Sequence[ProgressOrAuditEvent],
+) -> dict[str, ProgressOrAuditEvent]:
+    """Map pipeline stage keys strictly from persisted completion/decision events.
 
     Never fabricates node-start progress; only marks stages confirmed by persisted events.
     """
-    completed: dict[str, AuditEventRecord] = {}
+    completed: dict[str, ProgressOrAuditEvent] = {}
     for ev in events:
         if ev.event_type == "investigation_queued":
             completed["ingestion"] = ev
@@ -161,9 +167,13 @@ def derive_completed_stages(events: list[AuditEventRecord]) -> dict[str, AuditEv
     return completed
 
 
-def summarize_event_for_feed(event: AuditEventRecord) -> str:
-    """Build a concise, human-readable single-line summary for an audit/SSE event."""
-    payload = event.payload
+def summarize_event_for_feed(event: ProgressOrAuditEvent) -> str:
+    """Build a concise, human-readable single-line summary for an audit or SSE progress event."""
+    payload: dict[str, Any] = (
+        dict(event.summary)
+        if isinstance(event, InvestigationProgressEvent)
+        else dict(event.payload)
+    )
     etype = event.event_type
     if etype == "investigation_queued":
         src = payload.get("source_system", "")
@@ -206,7 +216,9 @@ def summarize_event_for_feed(event: AuditEventRecord) -> str:
     if etype == "analyst_decision_recorded":
         gate = payload.get("gate_type", "verdict")
         dec = payload.get("decision", "")
-        return f"Analyst '{event.actor_id}' recorded {gate} decision: {dec}"
+        if isinstance(event, AuditEventRecord):
+            return f"Analyst '{event.actor_id}' recorded {gate} decision: {dec}"
+        return f"Analyst recorded {gate} decision: {dec}"
     if etype == "investigation_completed":
         v = payload.get("verdict", "—")
         s = payload.get("severity", "—")

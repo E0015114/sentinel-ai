@@ -84,50 +84,53 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         owned_retriever: QdrantKnowledgeRetriever | None = None
-        if knowledge_retriever is None and resolved_settings.sentinel_rag_enabled:
-            try:
-                owned_retriever = create_knowledge_retriever(resolved_settings)
-                investigation_runner.set_knowledge_retriever(owned_retriever)
-                logger.info(
-                    "rag_retriever_initialized",
-                    qdrant_mode=resolved_settings.sentinel_qdrant_mode,
-                    qdrant_path=resolved_settings.sentinel_qdrant_path,
-                )
-            except (KnowledgeStoreError, OSError, Exception) as exc:
-                owned_retriever = None
-                investigation_runner.set_knowledge_retriever(None)
-                logger.warning(
-                    "rag_retriever_unavailable",
-                    error_type=type(exc).__name__,
-                    detail=str(exc),
-                )
-
-        await initialize_soc_database(db_manager, assets_seed_path=assets_seed_path)
-        await checkpointer_manager.initialize()
-        reconciled = await approval_service.reconcile_inflight_approvals()
-        logger.info(
-            "sentinel_api_started",
-            version=__version__,
-            environment=resolved_settings.sentinel_env,
-            deployment_mode=resolved_settings.sentinel_deployment_mode,
-            hitl_enabled=resolved_settings.sentinel_hitl_enabled,
-            rag_active=investigation_runner.knowledge_retriever is not None,
-            reconciled_approvals=reconciled,
-        )
+        persistence_initialized = False
         try:
+            if knowledge_retriever is None and resolved_settings.sentinel_rag_enabled:
+                try:
+                    owned_retriever = create_knowledge_retriever(resolved_settings)
+                    investigation_runner.set_knowledge_retriever(owned_retriever)
+                    logger.info(
+                        "rag_retriever_initialized",
+                        qdrant_mode=resolved_settings.sentinel_qdrant_mode,
+                        qdrant_path=resolved_settings.sentinel_qdrant_path,
+                    )
+                except (KnowledgeStoreError, OSError, ValueError) as exc:
+                    owned_retriever = None
+                    investigation_runner.set_knowledge_retriever(None)
+                    logger.warning(
+                        "rag_retriever_unavailable",
+                        error_type=type(exc).__name__,
+                        detail=str(exc),
+                    )
+
+            await initialize_soc_database(db_manager, assets_seed_path=assets_seed_path)
+            await checkpointer_manager.initialize()
+            persistence_initialized = True
+            reconciled = await approval_service.reconcile_inflight_approvals()
+            logger.info(
+                "sentinel_api_started",
+                version=__version__,
+                environment=resolved_settings.sentinel_env,
+                deployment_mode=resolved_settings.sentinel_deployment_mode,
+                hitl_enabled=resolved_settings.sentinel_hitl_enabled,
+                rag_active=investigation_runner.knowledge_retriever is not None,
+                reconciled_approvals=reconciled,
+            )
             yield
         finally:
             event_bus.shutdown()
             await approval_service.drain_inflight_tasks()
             await investigation_runner.drain_inflight_tasks()
-            try:
-                shutdown_reconciled = await approval_service.reconcile_inflight_approvals()
-            except Exception as exc:
-                shutdown_reconciled = 0
-                logger.warning(
-                    "shutdown_reconciliation_failed",
-                    error_type=type(exc).__name__,
-                )
+            shutdown_reconciled = 0
+            if persistence_initialized:
+                try:
+                    shutdown_reconciled = await approval_service.reconcile_inflight_approvals()
+                except Exception as exc:
+                    logger.warning(
+                        "shutdown_reconciliation_failed",
+                        error_type=type(exc).__name__,
+                    )
             if owned_retriever is not None:
                 owned_retriever.close()
                 investigation_runner.set_knowledge_retriever(None)

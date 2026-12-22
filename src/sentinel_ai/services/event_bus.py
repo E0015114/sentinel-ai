@@ -27,7 +27,7 @@ class InvestigationEventBus:
     """In-process pub/sub fan-out keyed by investigation UUID (single FastAPI worker)."""
 
     def __init__(self, *, max_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE) -> None:
-        self._max_queue_size = max(16, max_queue_size)
+        self._max_queue_size = max(1, max_queue_size)
         self._subscribers: dict[UUID, set[asyncio.Queue[AuditEventRecord | None]]] = {}
         self._closed = False
 

@@ -24,8 +24,10 @@ from sentinel_ai.api.schemas import (
     AuditEventListResponse,
     InvestigationEventsBatchResponse,
     InvestigationListResponse,
+    InvestigationProgressEvent,
     InvestigationRunResponse,
     InvestigationStartResponse,
+    ProgressSummaryValue,
     RemediationApprovalRequest,
     VerdictApprovalRequest,
 )
@@ -39,6 +41,7 @@ from sentinel_ai.persistence.repositories import (
     SQLAuditRepository,
     SQLInvestigationRepository,
 )
+from sentinel_ai.security.redactor import Redactor
 from sentinel_ai.services.approval_service import ApprovalService
 from sentinel_ai.services.event_bus import InvestigationEventBus
 from sentinel_ai.services.investigation_runner import InvestigationRunnerService
@@ -63,6 +66,71 @@ _ANALYST_ROLES = require_roles(
 )
 
 
+_MAX_SSE_SUMMARY_STR_LEN = 300
+
+# Strict per-event-type scalar allowlist for SSE and /events JSON fallback.
+# Explicitly excludes analyst comments, previous_state, updated_state, edited_remediation,
+# checkpoint_interrupt_id, idempotency_key, approval_id, actor_role, and hash links.
+_SSE_SUMMARY_ALLOWLIST: dict[str, frozenset[str]] = {
+    "investigation_queued": frozenset(
+        {"source_system", "external_alert_id", "source_severity", "status"}
+    ),
+    "stage_started": frozenset({"retry_mode", "hitl_enabled"}),
+    "stage_completed": frozenset(
+        {
+            "stage",
+            "alert_category",
+            "initial_severity",
+            "investigation_scope",
+            "fast_path_close",
+            "allowlist_matched",
+            "prompt_injection_detected",
+            "ioc_enriched_count",
+            "ti_degraded",
+            "warning_count",
+            "asset_criticality",
+            "recent_alert_count_24h",
+            "soc_degraded",
+            "verdict",
+            "severity",
+            "confidence",
+            "mitre_count",
+            "cve_count",
+            "rag_chunk_count",
+            "rag_degraded",
+            "effective_verdict",
+            "effective_severity",
+            "hitl_required",
+            "decision",
+            "containment_count",
+            "eradication_count",
+            "sigma_count",
+            "verification_status",
+            "verification_passed",
+            "stripped_count",
+            "has_final_report",
+            "remediation_approval_status",
+        }
+    ),
+    "approval_required": frozenset({"gate_type", "reason_for_pause"}),
+    "analyst_decision_recorded": frozenset({"gate_type", "decision"}),
+    "investigation_completed": frozenset(
+        {
+            "verdict",
+            "severity",
+            "confidence",
+            "verification_status",
+            "remediation_approval_status",
+            "verdict_overridden_by_analyst",
+            "llm_calls",
+            "total_tokens",
+        }
+    ),
+    "investigation_failed": frozenset({"status", "error_code", "error_type"}),
+    "investigation_cancelled": frozenset({"status"}),
+}
+
+
 def _parse_last_event_id(raw: str | None) -> int:
     if not raw:
         return 0
@@ -72,9 +140,38 @@ def _parse_last_event_id(raw: str | None) -> int:
     return 0
 
 
+def build_progress_event(event: AuditEventRecord) -> InvestigationProgressEvent:
+    """Project an AuditEventRecord onto the strict allowlisted SSE progress schema."""
+    allowed_keys = _SSE_SUMMARY_ALLOWLIST.get(event.event_type, frozenset())
+    sanitized_summary: dict[str, ProgressSummaryValue] = {}
+    for key in sorted(allowed_keys):
+        if key not in event.payload:
+            continue
+        raw_val = event.payload[key]
+        if isinstance(raw_val, (bool, int, float)):
+            sanitized_summary[key] = raw_val
+        elif isinstance(raw_val, str):
+            scrubbed, _ = Redactor.scrub_secrets_only(raw_val)
+            sanitized_summary[key] = scrubbed[:_MAX_SSE_SUMMARY_STR_LEN]
+
+    return InvestigationProgressEvent(
+        investigation_id=event.investigation_id,
+        seq_id=event.seq_id,
+        event_type=event.event_type,
+        stage_name=event.stage_name,
+        created_at=event.created_at,
+        summary=sanitized_summary,
+    )
+
+
 def _format_sse_event(event: AuditEventRecord) -> str:
-    payload_json = event.model_dump_json()
-    return f"id: {event.seq_id}\nevent: {event.event_type}\ndata: {payload_json}\n\n"
+    progress_event = build_progress_event(event)
+    payload_json = progress_event.model_dump_json()
+    return (
+        f"id: {progress_event.seq_id}\n"
+        f"event: {progress_event.event_type}\n"
+        f"data: {payload_json}\n\n"
+    )
 
 
 def _wants_json_events(request: Request, explicit_format: Literal["sse", "json"] | None) -> bool:
@@ -195,13 +292,14 @@ async def stream_investigation_events(
                 investigation_id,
                 after_seq=resume_seq,
             )
-            last_seq = items[-1].seq_id if items else resume_seq
+            progress_items = [build_progress_event(ev) for ev in items]
+            last_seq = progress_items[-1].seq_id if progress_items else resume_seq
             batch = InvestigationEventsBatchResponse(
                 investigation_id=investigation_id,
                 status=inv.status,
                 last_seq=last_seq,
-                items=items,
-                count=len(items),
+                items=progress_items,
+                count=len(progress_items),
             )
             return JSONResponse(content=batch.model_dump(mode="json"))
 

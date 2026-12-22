@@ -27,6 +27,7 @@ from sentinel_ai.api.schemas import (
     AuthMeResponse,
     InvestigationEventsBatchResponse,
     InvestigationListResponse,
+    InvestigationProgressEvent,
     InvestigationStartResponse,
     ProblemDetails,
     ReadinessResponse,
@@ -36,7 +37,7 @@ from sentinel_ai.api.schemas import (
     VersionResponse,
 )
 from sentinel_ai.domain.schemas.alert import RawAlertEnvelope
-from sentinel_ai.domain.schemas.audit import AuditChainVerificationResult, AuditEventRecord
+from sentinel_ai.domain.schemas.audit import AuditChainVerificationResult
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord
 
 _ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running"})
@@ -437,8 +438,8 @@ class SentinelAPIClient:
         max_reconnects: int = 5,
         backoff_schedule: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 5.0),
         on_reconnect: Callable[[int, int, str], None] | None = None,
-    ) -> Iterator[AuditEventRecord]:
-        """Consume SSE events with header-only auth, seq_id dedup, and Last-Event-ID reconnect."""
+    ) -> Iterator[InvestigationProgressEvent]:
+        """Consume allowlisted SSE progress events with header auth and Last-Event-ID reconnect."""
         current_seq = max(0, last_event_id)
         reconnect_attempt = 0
         timeout = httpx.Timeout(
@@ -471,7 +472,7 @@ class SentinelAPIClient:
 
                     reconnect_attempt = 0
                     for frame in iter_sse_lines(response.iter_lines()):
-                        parsed = AuditEventRecord.model_validate(json.loads(frame.data))
+                        parsed = InvestigationProgressEvent.model_validate(json.loads(frame.data))
                         if parsed.seq_id <= current_seq:
                             continue
                         current_seq = parsed.seq_id

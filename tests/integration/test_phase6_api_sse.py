@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 from uuid import UUID
 
 import httpx
+import pytest
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import update
 
@@ -31,6 +32,8 @@ from sentinel_ai.domain.schemas.investigation import (
 from sentinel_ai.llm.budget import BudgetTracker
 from sentinel_ai.llm.router import ModelTier, StructuredCallResult
 from sentinel_ai.persistence.models import InvestigationORM
+from sentinel_ai.persistence.repositories import SQLAuditRepository
+from sentinel_ai.services.event_bus import InvestigationEventBus
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -390,12 +393,25 @@ async def test_async_start_sse_stream_replay_json_fallback_and_filters(tmp_path:
         assert "triage" in stage_names
         assert "threat_analysis" in stage_names
 
-        # Verify SSE payloads remain concise summaries (never raw SIEM payload / full state)
+        # Verify SSE frames strictly follow the allowlisted InvestigationProgressEvent schema
+        expected_top_keys = {
+            "investigation_id",
+            "seq_id",
+            "event_type",
+            "stage_name",
+            "created_at",
+            "summary",
+        }
         for frame in frames:
-            payload_keys = set(frame["data"]["payload"].keys())
-            assert "canonical_alert" not in payload_keys
-            assert "raw_payload" not in payload_keys
-            assert "redaction_map" not in payload_keys
+            assert set(frame["data"].keys()) == expected_top_keys
+            summary = frame["data"]["summary"]
+            for val in summary.values():
+                assert isinstance(val, (str, int, float, bool))
+            assert "comments" not in summary
+            assert "previous_state" not in summary
+            assert "updated_state" not in summary
+            assert "checkpoint_interrupt_id" not in summary
+            assert "approval_id" not in summary
 
         # Verify Last-Event-ID replay returns strictly seq > 3 with zero gaps or duplicates
         replay_res = await client.get(
@@ -607,3 +623,252 @@ async def test_retry_fresh_reset_and_idempotent_reconciliation(tmp_path: Path) -
         )
         assert inv_ok.json()["status"] == "awaiting_approval"
         assert inv_ok.json()["budget_usage"]["llm_calls"] == 2
+
+
+async def test_sse_payload_security_excludes_sensitive_audit_fields_and_scrubs_secrets(
+    tmp_path: Path,
+) -> None:
+    """SSE and JSON /events expose only allowlisted, scrubbed summaries; /audit keeps full data."""
+    settings = _make_settings(tmp_path)
+    app = create_app(
+        settings,
+        llm_runner=_FakeLLM(_high_tp_handler),
+        mcp_transport="in_process",
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client,
+    ):
+        payload = json.loads(SAMPLE_C2_PATH.read_text(encoding="utf-8"))
+        sub = await client.post(
+            "/api/v1/alerts",
+            headers={"X-API-Key": ANALYST_KEY},
+            json=payload,
+        )
+        inv_id = sub.json()["investigation_id"]
+        await client.post(
+            f"/api/v1/investigations/{inv_id}/run",
+            headers={"X-API-Key": ANALYST_KEY},
+        )
+        # Submit Gate 1 decision with analyst comments & idempotency key
+        secret_comment = "Analyst verified C2 callback; internal note only."
+        g1 = await client.post(
+            f"/api/v1/investigations/{inv_id}/approvals/verdict",
+            headers={"X-API-Key": ANALYST_KEY, "Idempotency-Key": "sensitive-idem-key-999"},
+            json={"decision": "approve", "comments": secret_comment},
+        )
+        assert g1.status_code == 200
+
+        # Append an audit event containing a raw secret in reason_for_pause to verify scrubbing
+        async with app.state.db_manager.immediate_transaction() as session:
+            await SQLAuditRepository(session).append_event(
+                investigation_id=UUID(inv_id),
+                event_type="approval_required",
+                stage_name="remediation_approval",
+                actor_id="system",
+                payload={
+                    "gate_type": "remediation",
+                    "reason_for_pause": "Review token AKIAIOSFODNN7EXAMPLE before draft approval",
+                    "approval_id": "ap-secret-1",
+                    "checkpoint_interrupt_id": "ckpt-int-secret-1",
+                    "previous_state": {"sensitive": True},
+                    "updated_state": {"remediation_plan": {"steps": ["isolate"]}},
+                },
+            )
+
+        sse_res = await client.get(
+            f"/api/v1/investigations/{inv_id}/events",
+            headers={"X-API-Key": ANALYST_KEY, "Accept": "text/event-stream"},
+        )
+        json_res = await client.get(
+            f"/api/v1/investigations/{inv_id}/events?format=json",
+            headers={"X-API-Key": ANALYST_KEY, "Accept": "application/json"},
+        )
+        assert sse_res.status_code == 200
+        assert json_res.status_code == 200
+
+        # Neither SSE nor JSON /events may leak comments, raw secrets, state dumps, or hashes
+        for body_text in (sse_res.text, json_res.text):
+            assert secret_comment not in body_text
+            assert "sensitive-idem-key-999" not in body_text
+            assert "AKIAIOSFODNN7EXAMPLE" not in body_text
+            assert "ckpt-int-secret-1" not in body_text
+            assert "previous_state" not in body_text
+            assert "updated_state" not in body_text
+            assert "event_hash" not in body_text
+            assert "prev_hash" not in body_text
+            assert "actor_id" not in body_text
+
+        frames = _parse_sse_frames(sse_res.text)
+        decision_frames = [f for f in frames if f["event"] == "analyst_decision_recorded"]
+        assert len(decision_frames) == 1
+        assert decision_frames[0]["data"]["summary"] == {
+            "decision": "approve",
+            "gate_type": "verdict",
+        }
+        assert "[SECRET_REDACTED]" in frames[-1]["data"]["summary"]["reason_for_pause"]
+
+        # Full audit records remain accessible on the authenticated /audit endpoint
+        audit_res = await client.get(
+            f"/api/v1/investigations/{inv_id}/audit",
+            headers={"X-API-Key": ANALYST_KEY},
+        )
+        assert audit_res.status_code == 200
+        decision_audits = [
+            e for e in audit_res.json()["items"] if e["event_type"] == "analyst_decision_recorded"
+        ]
+        assert decision_audits[0]["actor_id"] == "analyst-1"
+        assert decision_audits[0]["payload"]["comments"] == secret_comment
+        assert "previous_state" in decision_audits[0]["payload"]
+        assert "event_hash" in decision_audits[0]
+
+
+async def test_event_bus_overflow_triggers_sse_gap_backfill_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    """When a subscriber queue overflows and drops live events, SSE backfills all seq_ids."""
+    settings = _make_settings(tmp_path)
+    app = create_app(
+        settings,
+        llm_runner=_FakeLLM(_high_tp_handler),
+        mcp_transport="in_process",
+    )
+    # Tiny 2-slot queue so bursting 6 events deterministically overflows & drops 4 items
+    tiny_bus = InvestigationEventBus(max_queue_size=2)
+    app.state.event_bus = tiny_bus
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client,
+    ):
+        payload = json.loads(SAMPLE_C2_PATH.read_text(encoding="utf-8"))
+        sub = await client.post(
+            "/api/v1/alerts",
+            headers={"X-API-Key": ANALYST_KEY},
+            json=payload,
+        )
+        inv_id_str = sub.json()["investigation_id"]
+        inv_uuid = UUID(inv_id_str)
+
+        # Put investigation into running state with seq 2 persisted
+        async with app.state.db_manager.immediate_transaction() as session:
+            await session.execute(
+                update(InvestigationORM)
+                .where(InvestigationORM.investigation_id == inv_id_str)
+                .values(status="running")
+            )
+            await SQLAuditRepository(session).append_event(
+                investigation_id=inv_uuid,
+                event_type="stage_started",
+                stage_name="orchestration",
+                actor_id="analyst-1",
+                payload={"retry_mode": "initial"},
+            )
+
+        collected_chunks: list[str] = []
+
+        async def _consume_sse() -> None:
+            async with client.stream(
+                "GET",
+                f"/api/v1/investigations/{inv_id_str}/events",
+                headers={"X-API-Key": ANALYST_KEY, "Accept": "text/event-stream"},
+            ) as resp:
+                assert resp.status_code == 200
+                async for text_chunk in resp.aiter_text():
+                    collected_chunks.append(text_chunk)
+
+        consumer_task = asyncio.create_task(_consume_sse())
+
+        # Wait until SSE endpoint has subscribed to the tiny bus
+        for _ in range(50):
+            if tiny_bus.subscriber_count(inv_uuid) == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert tiny_bus.subscriber_count(inv_uuid) == 1
+
+        # Persist seqs 3..8 in SQLite first
+        burst_events = []
+        stage_sequence = [
+            ("stage_completed", "triage"),
+            ("stage_completed", "enrich_threat_intel"),
+            ("stage_completed", "enrich_soc_context"),
+            ("stage_completed", "threat_analysis"),
+            ("stage_completed", "verify_and_report"),
+            ("investigation_completed", "verify_and_report"),
+        ]
+        async with app.state.db_manager.immediate_transaction() as session:
+            audit_repo = SQLAuditRepository(session)
+            for etype, stage in stage_sequence:
+                burst_events.append(
+                    await audit_repo.append_event(
+                        investigation_id=inv_uuid,
+                        event_type=etype,  # type: ignore[arg-type]
+                        stage_name=stage,
+                        actor_id="system",
+                        payload={"stage": stage},
+                    )
+                )
+            await session.execute(
+                update(InvestigationORM)
+                .where(InvestigationORM.investigation_id == inv_id_str)
+                .values(status="completed")
+            )
+
+        # Publish all 6 synchronously in one event-loop tick -> queue(maxsize=2) drops seqs 3..6
+        for ev in burst_events:
+            tiny_bus.publish(ev)
+
+        await asyncio.wait_for(consumer_task, timeout=5.0)
+        frames = _parse_sse_frames("".join(collected_chunks))
+        assert [f["id"] for f in frames] == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert frames[-1]["event"] == "investigation_completed"
+
+
+async def test_owned_rag_retriever_closed_on_startup_failure_and_narrow_except(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owned retriever closes if startup fails before yield; unexpected errors propagate."""
+    settings = _make_settings(tmp_path, rag_enabled=True)
+    owned_fake = _FakeRetriever()
+
+    monkeypatch.setattr(
+        "sentinel_ai.api.app.create_knowledge_retriever",
+        lambda _settings: owned_fake,
+    )
+
+    async def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("Simulated DB bootstrap failure before yield")
+
+    monkeypatch.setattr("sentinel_ai.api.app.initialize_soc_database", _boom)
+
+    app = create_app(
+        settings,
+        llm_runner=_FakeLLM(_high_tp_handler),
+        mcp_transport="in_process",
+    )
+    with pytest.raises(RuntimeError, match="Simulated DB bootstrap failure"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert owned_fake.closed is True
+
+    # Unexpected programming errors during retriever init must NOT be swallowed
+    def _programming_bug(_settings: Settings) -> Any:
+        raise TypeError("Unexpected programming bug")
+
+    monkeypatch.setattr("sentinel_ai.api.app.create_knowledge_retriever", _programming_bug)
+    app_bug = create_app(
+        settings,
+        llm_runner=_FakeLLM(_high_tp_handler),
+        mcp_transport="in_process",
+    )
+    with pytest.raises(TypeError, match="Unexpected programming bug"):
+        async with app_bug.router.lifespan_context(app_bug):
+            pass

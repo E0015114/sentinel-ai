@@ -10,7 +10,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from sentinel_ai.domain.schemas.audit import AuditEventRecord
+from sentinel_ai.api.schemas import InvestigationProgressEvent
 from sentinel_ai.ui.api_client import (
     APIProblemError,
     SentinelAPIClient,
@@ -19,23 +19,20 @@ from sentinel_ai.ui.api_client import (
 from sentinel_ai.ui.models import derive_completed_stages
 
 
-def _make_audit_event(
+def _make_progress_event(
     inv_id: Any,
     seq_id: int,
     event_type: str,
     stage_name: str,
-    payload: dict[str, Any] | None = None,
-) -> AuditEventRecord:
-    return AuditEventRecord(
+    summary: dict[str, Any] | None = None,
+) -> InvestigationProgressEvent:
+    return InvestigationProgressEvent(
         investigation_id=inv_id,
         seq_id=seq_id,
         event_type=event_type,  # type: ignore[arg-type]
         stage_name=stage_name,
-        actor_id="system",
-        payload=payload or {},
-        prev_hash="GENESIS" if seq_id == 1 else "a" * 64,
-        event_hash="b" * 64,
         created_at=datetime.now(UTC),
+        summary=summary or {},
     )
 
 
@@ -67,9 +64,9 @@ def test_sse_line_parser_handles_heartbeats_and_multiline_data() -> None:
 @pytest.mark.unit
 def test_sse_client_reconnects_with_last_event_id_and_deduplicates() -> None:
     inv_id = uuid4()
-    ev1 = _make_audit_event(inv_id, 1, "investigation_queued", "ingestion")
-    ev2 = _make_audit_event(inv_id, 2, "stage_completed", "triage")
-    ev3 = _make_audit_event(inv_id, 3, "approval_required", "verdict_approval")
+    ev1 = _make_progress_event(inv_id, 1, "investigation_queued", "ingestion")
+    ev2 = _make_progress_event(inv_id, 2, "stage_completed", "triage")
+    ev3 = _make_progress_event(inv_id, 3, "approval_required", "verdict_approval")
 
     seen_last_event_ids: list[str | None] = []
     stream_calls = {"count": 0}
