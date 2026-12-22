@@ -32,6 +32,7 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
         _env_file=None,  # type: ignore[call-arg]
         sentinel_env="test",
         sentinel_database_url=f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        sentinel_checkpointer_url=str(tmp_path / "phase1_checkpoints.db"),
         sentinel_api_keys_json=SecretStr(api_keys),
     )
     app = create_app(settings=settings)

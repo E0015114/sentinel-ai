@@ -113,6 +113,7 @@ def _make_settings(tmp_path: Path, name: str) -> Settings:
         _env_file=None,  # type: ignore[call-arg]
         sentinel_env="test",
         sentinel_database_url=f"sqlite+aiosqlite:///{(tmp_path / f'{name}.db').as_posix()}",
+        sentinel_hitl_enabled=False,
         sentinel_qdrant_mode="embedded",
         sentinel_qdrant_path=str(tmp_path / f"{name}_qdrant"),
         sentinel_ti_mock_fallback=True,

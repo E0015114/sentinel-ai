@@ -83,6 +83,7 @@ def _make_settings(
         _env_file=None,  # type: ignore[call-arg]
         sentinel_env="test",
         sentinel_database_url=f"sqlite+aiosqlite:///{db_path.as_posix()}",
+        sentinel_hitl_enabled=False,
         sentinel_ti_mock_fallback=mock_fallback,
         virustotal_api_key=SecretStr(vt_key) if vt_key else None,
         sentinel_max_tokens_per_investigation=30_000,
