@@ -1,191 +1,158 @@
 # SentinelAI
 
-**SentinelAI** is an AI engineering portfolio proof-of-concept demonstrating an enterprise-grade agentic cybersecurity platform for Tier 1–2 SOC alert triage, enrichment, MITRE ATT&CK correlation, and human-approved remediation drafting.
+**SentinelAI** is an agentic cybersecurity intelligence platform for Tier 1–2 SOC alert triage, IOC enrichment, MITRE ATT&CK and CVE correlation, hybrid RAG grounding, and two-gate human-approved remediation drafting. It runs locally with zero Docker required over SQLite, embedded Qdrant, FastMCP (STDIO), FastAPI, and Streamlit.
 
-## Current Milestone Status
+## Current Milestone Status (Phases 0–6 Complete)
 
-- **Phase 0 (Foundation)** — Complete: typed `pydantic-settings` config, secret-safe `structlog` logging, pure domain schemas & ports, deterministic SIEM alert normalizers (`canonical`, `elastic_ecs`, `ms_sentinel`), IOC extraction/defanging, and core security guardrails.
-- **Phase 1 (Backend & Persistence)** — Complete: FastAPI application factory, async SQLAlchemy 2.0 + SQLite WAL persistence behind Phase 0 repository protocols, idempotent alert ingestion service, and environment-driven `X-API-Key` RBAC authentication.
-- **Phase 2 (MCP Integration)** — Complete: two independent STDIO FastMCP servers (`sentinel-threat-intel` with 6 `ti_*` tools and `sentinel-soc-context` with 4 strictly read-only `soc_*` tools), explicit IOC-to-provider capability mapping, private-IOC blocking, opt-in mock mode (`SENTINEL_TI_MOCK_FALLBACK=false` default), and shared SQLite asset-seeding bootstrap.
-- **Phase 3 (LangGraph Multi-Agent Orchestration)** — Complete: 5-stage `StateGraph` (`triage`, parallel `enrich_threat_intel` || `enrich_soc_context`, `threat_analysis`, `remediation`, and deterministic `verify_and_report`), provider-agnostic `LLMRouter`, token/wall-clock budgets, PII/secret redaction, prompt-injection framing, and single-retry citation verification.
-- **Phase 4 (Enterprise Cybersecurity RAG & Knowledge Retrieval)** — Complete: local persistent Qdrant hybrid search (dense embeddings + lightweight BM25-inspired TF sparse encoder with Qdrant native `Modifier.IDF` fused via RRF) across four logical collections (`mitre_attack`, `vulnerabilities`, `playbooks_rules`, `incident_knowledge`), separated incremental/versioned ingestion pipeline (MITRE ATT&CK STIX 2.1, CISA KEV, resumable NVD CVE v2.0, Sigma rules, SOC runbooks, and explicitly labeled synthetic/demo incident cases), LangGraph Stage 3/4/5 grounding with symmetric partial-degradation handling, and offline `Recall@5` / `MRR@5` / `Exact-ID Hit@3` retrieval evaluation.
-- **Upcoming Phases** — Not yet implemented: HITL approval workflows, background workers / SSE API control plane, and Streamlit SOC Workbench.
+- **Phase 0 — Foundation & Security Primitives (Complete):** `pydantic-settings` configuration, secret-scrubbed `structlog` logging, pure domain schemas and ports, deterministic SIEM normalizers (`canonical`, `elastic_ecs`, `ms_sentinel`), IOC extraction/defanging, SSRF/private-IOC validation, PII/secret redaction, nonce-tagged prompt-injection framing, safe Sigma YAML validation, and SHA-256 audit hash chaining.
+- **Phase 1 — Backend & Persistence (Complete):** FastAPI control plane (`create_app`), async SQLAlchemy 2.0 + SQLite WAL persistence (`BEGIN IMMEDIATE` transactions), idempotent alert ingestion, RFC 7807 `ProblemDetails` error handling, and constant-time `X-API-Key` RBAC authentication.
+- **Phase 2 — Domain-Scoped FastMCP Servers (Complete):** Independent STDIO FastMCP servers (`sentinel-threat-intel` with 6 `ti_*` tools and `sentinel-soc-context` with 4 strictly read-only `soc_*` tools), explicit IOC-to-provider capability routing, private-IOC blocking, hardened vendor HTTP egress, and opt-in mock mode (`SENTINEL_TI_MOCK_FALLBACK=false` default).
+- **Phase 3 — LangGraph Multi-Agent Orchestration (Complete):** Hybrid deterministic + LLM `StateGraph` with parallel MCP enrichment behind an explicit join barrier, provider-agnostic `LLMRouter` (`gemini` default, plus `openai`, `anthropic`, and `ollama`), token/wall-clock budgets, and single-retry deterministic citation & Sigma verification.
+- **Phase 4 — Enterprise Cybersecurity Hybrid RAG (Complete):** Local persistent Qdrant hybrid search (dense embeddings + lightweight BM25-inspired TF sparse encoder with Qdrant native `Modifier.IDF`, fused via RRF) across 4 collections (`mitre_attack`, `vulnerabilities`, `playbooks_rules`, `incident_knowledge`), incremental versioned ingestion, manifest validation, and offline retrieval benchmarks.
+- **Phase 5 — Two-Gate HITL Approvals & Crash Reconciliation (Complete):** Durable LangGraph `interrupt()` / `Command(resume=...)` gates over isolated SQLite checkpointing (`./data/checkpoints.db`), Gate 1 verdict review (`approve` / `override_verdict` / `reject_as_fp`), Gate 2 inert draft remediation review (`approve` / `edit` / `reject`), severity-based RBAC, atomic CAS claiming, idempotency replay, 6-window crash reconciliation, and SHA-256 audit-chain verification.
+- **Phase 6 — SOC Analyst Interface & Allowlisted SSE Streaming (Complete):** Thin, API-driven Streamlit SOC Workbench, non-blocking investigation start (`POST /start`), single-worker in-process `InvestigationEventBus`, allowlisted secret-scrubbed SSE progress stream (`Last-Event-ID` replay, subscribe-before-catchup, `seq_id` gap backfill, JSON fallback), two-mode `failed_retryable` retry, and owned-only Qdrant lifespan with graceful degradation.
+
+> **Current Deployment Scope:** SentinelAI runs as a single-worker local application (SQLite WAL + embedded Qdrant + in-process `InvestigationEventBus`). PostgreSQL, Redis, Docker Compose, distributed workers, and multi-worker SSE pub/sub are not implemented yet and remain optional future milestones.
 
 ---
 
-## Local Setup & Run (Windows PowerShell)
+## Architecture Overview
 
-### 1. Install dependencies
+### Nine-Node LangGraph Workflow & Two HITL Gates
+
+1. **`triage`** — Deterministic allowlist/conflict guard + prompt-injection marker scan + fast-tier LLM triage (high-confidence benign fast path skips enrichment and remediation).
+2. **`enrich_threat_intel`** — Deterministic bounded parallel `sentinel-threat-intel` MCP lookups for public IOCs only.
+3. **`enrich_soc_context`** — Deterministic `sentinel-soc-context` MCP lookups (runs in parallel with Stage 2a behind an explicit LangGraph join barrier).
+4. **`threat_analysis`** — Reasoning-tier LLM correlation grounded in Qdrant hybrid RAG (`mitre_attack`, `vulnerabilities`, `incident_knowledge`).
+5. **`verdict_approval` (Gate 1 HITL)** — Pure `interrupt()` gate triggered on High/Critical severity, low confidence (`< 0.70`), `suspicious_needs_escalation`, conflicting/allowlist signals, `crown_jewel` asset, or prompt-injection markers (or always when `SENTINEL_HITL_POLICY=always`). Preserves original model assessment immutably on override.
+6. **`remediation`** — Reasoning-tier LLM drafting inert containment/eradication steps (`requires_human_approval=True`) and Sigma/KQL rules grounded in `playbooks_rules` and `incident_knowledge`.
+7. **`verify_and_report`** — Deterministic verification of IOCs, MITRE IDs, CVEs, RAG chunk IDs, Sigma YAML safety, and secret leakage with at most 1 repair pass.
+8. **`remediation_approval` (Gate 2 HITL)** — Pure `interrupt()` gate for reviewing, editing (with server-side Sigma validation before claiming), approving, or rejecting inert remediation drafts. SentinelAI **never** auto-executes remediation actions.
+9. **`finalize_report`** — Compiles final JSON + HTML-escaped Markdown `FinalInvestigationReport` with analyst decisions, approval status, and rejected draft digest (if rejected).
+
+### Key Subsystems
+
+- **FastAPI Control Plane (`/api/v1`):** Versioned REST + SSE API, constant-time `X-API-Key` RBAC (`siem_ingestor`, `soc_analyst`, `soc_lead`, `admin`), RFC 7807 `ProblemDetails` errors, `X-Request-ID` propagation, startup & graceful-shutdown reconciliation, and single-worker in-process `InvestigationEventBus`.
+- **Streamlit SOC Workbench (`src/sentinel_ai/ui/`):** Thin HTTP/SSE client with zero direct DB, Qdrant, or orchestration imports. Main screens:
+  - **SOC Dashboard** — KPI counts, status/severity/source filters, alert & investigation queue with Start/Retry/Open actions.
+  - **Submit Alert** — Bundled sample alert selector (`GET /api/v1/alerts/samples`) and SIEM JSON upload/paste with inline RFC 7807 validation errors and idempotent replay notices.
+  - **Pending Approvals Queue** — FIFO queue across Gate 1 and Gate 2 with critical-severity RBAC indicators.
+  - **Investigation Workspace** — Completion-based live SSE progress monitor (with `Last-Event-ID` reconnect and `F5` URL query-param recovery), active Gate 1/Gate 2 HITL approval forms (including structured remediation draft editor), and 7 inspection tabs (*Summary & Verdict*, *MITRE & CVEs*, *IOC & SOC Context*, *Evidence & Provenance*, *RAG & Remediation*, *Approvals*, and *Audit History* with `soc_lead`/`admin` SHA-256 verification).
+- **MCP Servers (STDIO):** `sentinel-threat-intel` (`ti_lookup_ip`, `ti_lookup_domain`, `ti_lookup_url`, `ti_lookup_hash`, `ti_lookup_threatfox`, `ti_lookup_urlhaus` over AbuseIPDB, VirusTotal, ThreatFox, URLhaus + opt-in mock) and `sentinel-soc-context` (`soc_search_alerts`, `soc_get_investigation_history`, `soc_lookup_asset`, `soc_get_incident_context`).
+- **Qdrant Hybrid RAG (`./data/qdrant`):** 4 collections — `mitre_attack`, `vulnerabilities`, `playbooks_rules`, and `incident_knowledge` (explicitly tagged `is_synthetic=true`). Dense providers: `fastembed` (`BAAI/bge-small-en-v1.5`, 384d default), `gemini`, `openai`, `ollama`. Sparse providers: `bm25_cyber` (default) or `fastembed_bm25`.
+- **LLM Providers (`llm/router.py`):** `gemini` (default: `gemini-2.5-flash` fast / `gemini-2.5-pro` reasoning), `openai`, `anthropic`, and `ollama`, with configurable fallback provider/model and per-investigation token/time budgets.
+- **Persistence:** Separated SQLite WAL files — `./data/sentinel.db` (`alerts`, `investigations`, `assets`, `analyst_approvals`, `audit_events`) and `./data/checkpoints.db` (`AsyncSqliteSaver` with explicit msgpack module allowlist).
+
+---
+
+## FastAPI Endpoints (`/api/v1`)
+
+All protected routes require `X-API-Key` in HTTP headers (never query params) and return RFC 7807 `application/problem+json` on errors.
+
+| Method & Path | Roles | Purpose |
+| :--- | :--- | :--- |
+| `GET /api/v1/health/live`, `/health/ready`, `/version` | Public | Liveness, SQLite domain + checkpointer readiness, and service version metadata. |
+| `GET /api/v1/auth/me` | All authenticated | Returns `principal_id`, `role`, and role-derived UI capability flags. |
+| `POST /api/v1/alerts` | `siem_ingestor`+ | Idempotent alert normalization & queued investigation creation (`202` / `200` replay). |
+| `GET /api/v1/alerts/samples` | `siem_ingestor`+ | Lists bundled sample SIEM envelopes from `knowledge/sample_alerts/`. |
+| `GET /api/v1/alerts`, `GET /api/v1/alerts/{alert_id}` | `soc_analyst`+ | Lists (`?severity=&source_system=&limit=`) or fetches canonical alerts. |
+| `GET /api/v1/investigations`, `/{id}` | `soc_analyst`+ | Lists (`?status=&severity=&limit=`) or fetches full `InvestigationRecord`. |
+| `POST /api/v1/investigations/{id}/start` | `soc_analyst`+ | Non-blocking async start or safe `failed_retryable` retry (`202 Accepted`). |
+| `POST /api/v1/investigations/{id}/run` | `soc_analyst`+ | Synchronous local-demo execution until Gate 1 pause or completion. |
+| `GET /api/v1/investigations/{id}/events` | `soc_analyst`+ | Allowlisted, secret-scrubbed SSE progress stream (`Last-Event-ID` replay + DB gap backfill) or JSON batch fallback (`Accept: application/json` / `?format=json`). |
+| `GET /api/v1/approvals/pending`, `/{approval_id}` | `soc_analyst`+ | FIFO pending HITL approval queue and single approval lookup. |
+| `GET /api/v1/investigations/{id}/approvals` | `soc_analyst`+ | Chronological pending and resolved approvals for an investigation. |
+| `POST /api/v1/investigations/{id}/approvals/verdict` | `soc_analyst`+ (`critical` override/reject: `soc_lead`/`admin`) | Gate 1 verdict decision (`approve` / `override_verdict` / `reject_as_fp`) with `Idempotency-Key` support. |
+| `POST /api/v1/investigations/{id}/approvals/remediation` | `soc_analyst`+ (`critical` approve/edit: `soc_lead`/`admin`) | Gate 2 inert draft remediation decision (`approve` / `edit` / `reject`) with Sigma validation before claim. |
+| `GET /api/v1/investigations/{id}/audit` | `soc_analyst`+ | Full ordered hash-chained `AuditEventRecord` history (`?after_seq=0`). |
+| `GET /api/v1/admin/audit/verify/{id}` | `soc_lead`, `admin` | Recomputes SHA-256 hash chain over persisted `audit_events`. |
+| `GET /api/v1/admin/status` | `admin` | Operational counts and DB readiness summary. |
+
+---
+
+## Setup & Launch (Windows PowerShell)
+
+### 1. Install Dependencies
 
 ```powershell
 uv sync
 ```
 
-### 2. Initialize local `.env` with secure random API keys
+### 2. Initialize Local `.env` and Configure Roles & LLM Key
 
 ```powershell
 uv run sentinel init-env
 ```
 
-This creates a gitignored `.env` from `.env.example` with a randomly generated `admin` API key in `SENTINEL_API_KEYS_JSON`. To test analyst vs. admin RBAC locally, add a second `soc_analyst` entry to `SENTINEL_API_KEYS_JSON` in `.env`:
+Edit the generated gitignored `.env` to configure:
+- Your LLM provider API key (e.g., `GEMINI_API_KEY=...`, or switch `SENTINEL_LLM_PROVIDER` to `openai`, `anthropic`, or `ollama`).
+- Optional multi-role keys in `SENTINEL_API_KEYS_JSON` to demonstrate RBAC locally (e.g., `soc_analyst`, `soc_lead`, `admin`, `siem_ingestor`).
+- Optional `SENTINEL_TI_MOCK_FALLBACK=true` if running without live Threat Intelligence vendor keys (`ABUSECH_AUTH_KEY`, `VIRUSTOTAL_API_KEY`, `ABUSEIPDB_API_KEY`).
 
-```env
-SENTINEL_API_KEYS_JSON={"sai_analyst_local_key":{"principal_id":"analyst-1","role":"soc_analyst"},"sai_admin_local_key":{"principal_id":"local-admin","role":"admin"}}
-```
+### 3. Ingest Offline Cybersecurity RAG Knowledge (Run While API Is Stopped)
 
-### 3. Start the FastAPI backend
-
-```powershell
-uv run uvicorn sentinel_ai.api.app:create_app --factory --host 127.0.0.1 --port 8000 --reload
-```
-
-*(If `uv` is not on your `PATH`, run `.\.venv\Scripts\uvicorn.exe sentinel_ai.api.app:create_app --factory --host 127.0.0.1 --port 8000 --reload`.)*
-
-On startup, the application automatically creates `./data/sentinel.db` in SQLite WAL mode and initializes the `alerts` and `investigations` tables. Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
-
----
-
-## API Endpoints (`/api/v1`)
-
-All protected endpoints require the `X-API-Key` header and return RFC 7807 `application/problem+json` on errors with `X-Request-ID` correlation.
-
-| Method & Path | Access / Roles | Description |
-| :--- | :--- | :--- |
-| `GET /api/v1/health/live` | Public | Process liveness probe (`200 OK`). |
-| `GET /api/v1/health/ready` | Public | Readiness probe checking SQLite connectivity (`200 OK` / `503`). |
-| `GET /api/v1/version` | Public | Service, package, API version, environment, and deployment mode. |
-| `POST /api/v1/alerts` | `siem_ingestor`, `soc_analyst`, `soc_lead`, `admin` | Validates `RawAlertEnvelope`, normalizes to `CanonicalAlert`, persists alert + queued investigation, returns unique `investigation_id` (`202 Accepted`, or `200 OK` with `X-Idempotent-Replay: true` on duplicate). |
-| `GET /api/v1/alerts` | `soc_analyst`, `soc_lead`, `admin` | Lists recently persisted canonical alerts (`?limit=50`). |
-| `GET /api/v1/alerts/{alert_id}` | `soc_analyst`, `soc_lead`, `admin` | Retrieves a persisted `CanonicalAlert` by UUID. |
-| `GET /api/v1/investigations` | `soc_analyst`, `soc_lead`, `admin` | Lists investigations, optionally filtered by `?status=queued\|running\|awaiting_approval\|completed\|failed_retryable\|failed\|cancelled`. |
-| `GET /api/v1/investigations/{investigation_id}` | `soc_analyst`, `soc_lead`, `admin` | Retrieves a persisted `InvestigationRecord` with status and UTC timestamps. |
-| `GET /api/v1/admin/status` | `admin` | Returns DB readiness, total alert count, and investigation counts grouped by status. |
-
----
-
-## Example Requests
-
-### PowerShell (`Invoke-RestMethod`)
+Embedded Qdrant holds an exclusive local file lock on `./data/qdrant`, so run ingestion before starting FastAPI:
 
 ```powershell
-# 1. Health & version (public)
-Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/ready
-Invoke-RestMethod http://127.0.0.1:8000/api/v1/version
-
-# 2. Submit a canonical sample alert
-$apiKey = "<YOUR_API_KEY_FROM_DOTENV>"
-$payload = Get-Content -Raw .\knowledge\sample_alerts\canonical_c2.json
-$res = Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8000/api/v1/alerts `
-  -Headers @{ "X-API-Key" = $apiKey; "Idempotency-Key" = "demo-can-0001" } `
-  -ContentType "application/json" `
-  -Body $payload
-$res
-
-# 3. Fetch the persisted investigation record
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/investigations/$($res.investigation_id)" `
-  -Headers @{ "X-API-Key" = $apiKey }
-
-# 4. Admin-only status endpoint (returns 403 for soc_analyst, 200 for admin)
-Invoke-RestMethod -Uri http://127.0.0.1:8000/api/v1/admin/status `
-  -Headers @{ "X-API-Key" = $apiKey }
-```
-
-### `curl`
-
-```bash
-curl -s http://127.0.0.1:8000/api/v1/health/ready
-curl -s http://127.0.0.1:8000/api/v1/version
-
-curl -s -X POST http://127.0.0.1:8000/api/v1/alerts \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: <YOUR_API_KEY>" \
-  -H "Idempotency-Key: demo-can-0001" \
-  -d @knowledge/sample_alerts/canonical_c2.json
-
-curl -s http://127.0.0.1:8000/api/v1/admin/status \
-  -H "X-API-Key: <YOUR_ADMIN_API_KEY>"
-```
-
----
-
-## Phase 2: FastMCP Servers (STDIO)
-
-SentinelAI exposes two logically independent FastMCP servers over **STDIO** transport (logging strictly to `stderr` so `stdout` carries clean JSON-RPC frames):
-
-### 1. Threat Intelligence MCP Server (`sentinel-threat-intel`)
-
-- **Tools:** `ti_lookup_ip`, `ti_lookup_domain`, `ti_lookup_url`, `ti_lookup_hash`, `ti_lookup_threatfox`, `ti_lookup_urlhaus`.
-- **Providers & Optional Env Keys:** Abuse.ch ThreatFox & URLhaus (`ABUSECH_AUTH_KEY`), VirusTotal v3 (`VIRUSTOTAL_API_KEY`), AbuseIPDB v2 (`ABUSEIPDB_API_KEY`).
-- **Security & Capability Rules:** Validates all IOCs via `security/ioc_validator.py`, blocks private/internal IPs and corporate domains (`ERR_PRIVATE_IOC`) before any network call, never fetches target URLs directly, enforces vendor HTTPS allowlist with redirects disabled, and routes strictly by explicit IOC-to-provider capabilities (never querying unsupported providers such as SHA-1 on ThreatFox/URLhaus).
-- **Opt-In Mock Mode:** `SENTINEL_TI_MOCK_FALLBACK=false` by default (returns `ERR_PROVIDER_UNCONFIGURED` when no live key is configured). When explicitly enabled (`SENTINEL_TI_MOCK_FALLBACK=true`), mock responses always return `verdict="unknown"`, `risk_score=0`, `is_mock=true`, clear mock provenance, and are never combined with live provider results.
-
-### 2. SOC Context MCP Server (`sentinel-soc-context`)
-
-- **Tools (Strictly Read-Only):** `soc_search_alerts`, `soc_get_investigation_history`, `soc_lookup_asset`, `soc_get_incident_context`.
-- **Persistence:** Reuses Phase 1's SQLite database (`SENTINEL_DATABASE_URL`) and shares FastAPI's single idempotent database & asset-seeding bootstrap (`knowledge/assets_seed.yml` + `knowledge/allowlists_seed.yml`). Never fabricates missing alerts, investigations, or assets.
-
-### Launch & End-to-End STDIO Demo (PowerShell)
-
-```powershell
-# Launch Threat Intelligence MCP Server over STDIO
-uv run sentinel mcp threat-intel
-
-# Launch SOC Context MCP Server over STDIO
-uv run sentinel mcp soc-context
-
-# Run end-to-end STDIO demonstration (opt-in mock mode if no TI API keys are configured)
-uv run sentinel mcp-demo --enable-mock --seed-sample-alerts
-
-# Run end-to-end STDIO demonstration using live TI API keys from .env
-uv run sentinel mcp-demo --seed-sample-alerts
-```
-
-*(If `uv` is not on your `PATH`, invoke `.\.venv\Scripts\sentinel.exe` directly.)*
-
----
-
-## Phase 4: Enterprise Cybersecurity Hybrid RAG (Qdrant)
-
-SentinelAI keeps **exact IOC reputation lookups** (IPv4/IPv6, domains, URLs, MD5/SHA1/SHA256) strictly in the Phase 2 Threat Intelligence MCP server and uses **local persistent Qdrant** (`./data/qdrant`, zero Docker required) for hybrid cybersecurity knowledge retrieval:
-
-- **Logical Collections:**
-  - `mitre_attack` — MITRE ATT&CK Enterprise techniques & mitigations (offline STIX 2.1 seed or `--live` official STIX sync).
-  - `vulnerabilities` — CISA KEV catalog + NVD CVE v2.0 records (offline seeds or `--live` resumable incremental NVD sync with overlap window & atomic watermark).
-  - `playbooks_rules` — Curated SOC investigation/containment runbooks (heading-aware Markdown) and whole-file `validate_sigma_rule`-checked Sigma YAML rules.
-  - `incident_knowledge` — Curated **synthetic/demo** POC reference cases (`is_synthetic=true`, `data_origin="synthetic_demo"`), clearly labeled in metadata, prompts, and reports so they are never mistaken for genuine historical organizational incidents.
-- **Hybrid Retrieval & Providers:** Provider-agnostic dense embeddings (`fastembed` `BAAI/bge-small-en-v1.5` 384d default, plus `gemini`, `openai`, and `ollama`) paired with a lightweight BM25-inspired TF sparse encoder (`bm25_cyber`) + Qdrant native `Modifier.IDF` and `Fusion.RRF`. Provider/model/dimension consistency is validated against `ingestion_manifest.json` before both ingestion and retrieval.
-
-### Ingestion, Search, Investigation & Evaluation (PowerShell)
-
-```powershell
-# 1. Ingest all offline curated seeds into ./data/qdrant (idempotent; re-running skips unchanged chunks)
 uv run sentinel ingest --all
+```
 
-# 2. Optional live feed sync (MITRE STIX, CISA KEV, and resumable incremental NVD v2.0)
-uv run sentinel ingest --sources mitre,kev,nvd --live
+### 4. Start FastAPI (Single Worker) and Streamlit
 
-# 3. Direct hybrid retrieval inspection with metadata filters and provenance
+Open two PowerShell terminals in the repository root:
+
+```powershell
+# Terminal 1 — FastAPI Control Plane (MUST be single worker for in-process InvestigationEventBus;
+# avoid --reload on Windows when spawning STDIO MCP subprocesses)
+uv run uvicorn sentinel_ai.api.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+```powershell
+# Terminal 2 — Streamlit SOC Workbench (http://localhost:8501)
+uv run streamlit run src/sentinel_ai/ui/app.py
+```
+
+*(If `uv` is not on your `PATH`, invoke `.\.venv\Scripts\uvicorn.exe`, `.\.venv\Scripts\streamlit.exe`, or `.\.venv\Scripts\sentinel.exe` directly. For single-user local demo convenience across browser refreshes, you may optionally set `$env:SENTINEL_UI_API_KEY = "<your_dev_key>"` in Terminal 2 — never use a shared env key in multi-user deployments.)*
+
+Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
+
+---
+
+## End-to-End SOC Demonstration Workflow
+
+1. **Authenticate:** Open `http://localhost:8501` and sign in via the sidebar `X-API-Key` box using a `soc_analyst` key (validated via `GET /api/v1/auth/me`).
+2. **Submit & Start Alert:** Navigate to **Submit Alert**, pick `canonical_c2.json` (or upload a custom `elastic_ecs` / `ms_sentinel` JSON), click **Generate Fresh ID** if re-running, and click **Submit & Start Investigation**.
+3. **Monitor Live SSE Progress:** Watch completed LangGraph stages (`triage`, `enrich_threat_intel`, `enrich_soc_context`, `threat_analysis`) arrive live over `/events`. Press `F5` mid-run to verify URL query-param + `Last-Event-ID` state recovery.
+4. **Gate 1 — Verdict Review:** When paused at `awaiting_approval` (Gate 1), inspect the **MITRE & CVEs**, **IOC & SOC Context**, **Evidence & Provenance**, and **RAG & Remediation** tabs, then approve or override the verdict with analyst comments.
+5. **Gate 2 — Draft Remediation Review:** After Stage 4/5 drafts containment steps and Sigma rules, review or edit the inert draft (invalid Sigma YAML is rejected before locking the gate) and submit your decision.
+6. **Audit Integrity & RBAC Verification:** Open the **Audit History** tab, switch to a `soc_lead` or `admin` key in the sidebar, and click **Verify SHA-256 Audit Chain Integrity** (`valid: true`). Test a `critical` alert (`ms_sentinel_brute_force.json`) to observe `soc_analyst` vs. `soc_lead` RBAC enforcement.
+
+### Useful CLI Commands
+
+```powershell
+uv run sentinel mcp-demo --enable-mock --seed-sample-alerts
 uv run sentinel rag-search --collection vulnerabilities --query "CVE-2023-23397 Outlook NTLM" --is-kev
-
-# 4. Run lightweight offline retrieval evaluation (Recall@5, MRR@5, Exact-ID@3, attribution, relevance)
 uv run sentinel rag-eval --auto-ingest
-
-# 5. Run end-to-end investigation with Qdrant hybrid RAG (pass --no-rag to disable)
-uv run sentinel investigate --alert-file knowledge/sample_alerts/ms_sentinel_brute_force.json --enable-mock-ti
+uv run sentinel investigate --alert-file knowledge/sample_alerts/canonical_c2.json --enable-mock-ti --no-hitl
 ```
 
 ---
 
-## Verification Commands
+## Local Verification Results
+
+Executed locally on Windows (Python 3.12):
+
+- **Automated Tests (`pytest`):** **123 passed** (unit, MCP, LangGraph orchestration, Qdrant hybrid RAG, Phase 5 HITL/restart/crash-recovery/RBAC/audit, Phase 6 SSE/overflow/security, and Streamlit `AppTest` smoke tests).
+- **Linter (`ruff check src tests`):** Passed (`All checks passed!`).
+- **Static Type Checking (`mypy src/sentinel_ai`):** Passed (`Success: no issues found in 110 source files`, strict mode).
 
 ```powershell
 uv run pytest
-uv run ruff check .
+uv run ruff check src tests
 uv run mypy src/sentinel_ai
 ```
 
-## Architecture & Design Docs
+## Architecture & Design Documentation
 
 - [ARCHITECTURE_BLUEPRINT.md](./ARCHITECTURE_BLUEPRINT.md)
 - [TECHNICAL_DESIGN.md](./TECHNICAL_DESIGN.md)
