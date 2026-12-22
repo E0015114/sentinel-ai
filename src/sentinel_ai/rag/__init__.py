@@ -1,0 +1,71 @@
+"""Enterprise Cybersecurity Hybrid RAG layer (Qdrant + Dense + BM25-inspired TF/IDF)."""
+
+from sentinel_ai.rag.chunking import (
+    SENTINEL_RAG_NAMESPACE,
+    chunk_document,
+    compute_content_hash,
+    make_chunk_id,
+    make_point_id,
+)
+from sentinel_ai.rag.embeddings import (
+    CyberTFBM25SparseProvider,
+    DenseEmbeddingProvider,
+    FastEmbedBM25SparseProvider,
+    FastEmbedDenseProvider,
+    GeminiDenseProvider,
+    HashDenseProvider,
+    OllamaDenseProvider,
+    OpenAIDenseProvider,
+    SparseEmbeddingProvider,
+    create_dense_embedding_provider,
+    create_sparse_embedding_provider,
+    stable_token_index,
+    tokenize_cyber_text,
+)
+from sentinel_ai.rag.models import (
+    ALL_KNOWLEDGE_COLLECTIONS,
+    CollectionManifest,
+    IngestionStats,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    NvdSyncState,
+    SparseEmbedding,
+)
+from sentinel_ai.rag.qdrant_store import (
+    QdrantKnowledgeRetriever,
+    QdrantKnowledgeStore,
+    build_qdrant_filter,
+    create_knowledge_retriever,
+)
+
+__all__ = [
+    "ALL_KNOWLEDGE_COLLECTIONS",
+    "SENTINEL_RAG_NAMESPACE",
+    "CollectionManifest",
+    "CyberTFBM25SparseProvider",
+    "DenseEmbeddingProvider",
+    "FastEmbedBM25SparseProvider",
+    "FastEmbedDenseProvider",
+    "GeminiDenseProvider",
+    "HashDenseProvider",
+    "IngestionStats",
+    "KnowledgeChunk",
+    "KnowledgeDocument",
+    "NvdSyncState",
+    "OllamaDenseProvider",
+    "OpenAIDenseProvider",
+    "QdrantKnowledgeRetriever",
+    "QdrantKnowledgeStore",
+    "SparseEmbedding",
+    "SparseEmbeddingProvider",
+    "build_qdrant_filter",
+    "chunk_document",
+    "compute_content_hash",
+    "create_dense_embedding_provider",
+    "create_knowledge_retriever",
+    "create_sparse_embedding_provider",
+    "make_chunk_id",
+    "make_point_id",
+    "stable_token_index",
+    "tokenize_cyber_text",
+]
