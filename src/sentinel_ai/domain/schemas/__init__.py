@@ -17,9 +17,15 @@ from sentinel_ai.domain.schemas.alert import (
 )
 from sentinel_ai.domain.schemas.approval import (
     AnalystDecision,
+    AnyApprovalDecisionType,
     ApprovalDecisionType,
+    ApprovalGateType,
     ApprovalRecord,
+    ApprovalStatus,
     InterruptPayload,
+    RemediationApprovalStatus,
+    RemediationDecision,
+    RemediationDecisionType,
 )
 from sentinel_ai.domain.schemas.audit import (
     AuditChainVerificationResult,
@@ -65,6 +71,7 @@ from sentinel_ai.domain.schemas.mcp import (
     ToolProvenance,
     ToolProvenanceMode,
 )
+from sentinel_ai.domain.schemas.remediation import compute_remediation_digest
 
 __all__ = [
     "ActionStep",
@@ -72,8 +79,11 @@ __all__ = [
     "AllowlistConflict",
     "AllowlistMatch",
     "AnalystDecision",
+    "AnyApprovalDecisionType",
     "ApprovalDecisionType",
+    "ApprovalGateType",
     "ApprovalRecord",
+    "ApprovalStatus",
     "AssetContext",
     "AssetCriticality",
     "AuditChainVerificationResult",
@@ -108,6 +118,9 @@ __all__ = [
     "ProcessEntity",
     "ProviderHit",
     "RawAlertEnvelope",
+    "RemediationApprovalStatus",
+    "RemediationDecision",
+    "RemediationDecisionType",
     "RemediationPlanOutput",
     "RetrievedChunk",
     "SeverityLevel",
@@ -122,4 +135,5 @@ __all__ = [
     "VerdictType",
     "VerificationDiff",
     "VerificationOutput",
+    "compute_remediation_digest",
 ]

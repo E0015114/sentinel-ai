@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from sentinel_ai.domain.schemas.alert import AssetContext, CanonicalAlert, RawAlertEnvelope
-from sentinel_ai.domain.schemas.approval import ApprovalRecord
+from sentinel_ai.domain.schemas.approval import (
+    AnyApprovalDecisionType,
+    ApprovalGateType,
+    ApprovalRecord,
+    ApprovalStatus,
+    OverrideSeverityType,
+    OverrideVerdictType,
+)
 from sentinel_ai.domain.schemas.audit import AuditEventRecord, AuditEventType
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord, InvestigationStatus
+from sentinel_ai.domain.schemas.remediation import RemediationPlanOutput
 
 
 @runtime_checkable
@@ -81,14 +90,87 @@ class InvestigationRepository(Protocol):
 
 @runtime_checkable
 class ApprovalRepository(Protocol):
-    """Persistence contract for immutable analyst HITL approvals and overrides."""
+    """Persistence contract for HITL approval gates and immutable resolution records."""
 
-    async def record(self, approval: ApprovalRecord) -> ApprovalRecord:
-        """Persist a new immutable analyst approval record."""
+    async def create_pending(self, approval: ApprovalRecord) -> ApprovalRecord:
+        """Persist a newly paused pending approval (idempotent by checkpoint_interrupt_id)."""
+        ...
+
+    async def get_by_id(self, approval_id: UUID) -> ApprovalRecord | None:
+        """Fetch an approval record by UUID."""
+        ...
+
+    async def get_by_idempotency_key(self, idempotency_key: str) -> ApprovalRecord | None:
+        """Fetch an approval record claimed/resolved under the given Idempotency-Key."""
+        ...
+
+    async def get_by_checkpoint_interrupt_id(
+        self,
+        checkpoint_interrupt_id: str,
+    ) -> ApprovalRecord | None:
+        """Fetch an approval record bound to a specific LangGraph Interrupt.id."""
+        ...
+
+    async def get_active_for_investigation(
+        self,
+        investigation_id: UUID,
+    ) -> ApprovalRecord | None:
+        """Return the active (pending or resolving) approval for an investigation, if any."""
+        ...
+
+    async def list_pending(
+        self,
+        *,
+        gate_type: ApprovalGateType | None = None,
+        investigation_id: UUID | None = None,
+        limit: int = 50,
+    ) -> list[ApprovalRecord]:
+        """List pending approvals oldest-first (FIFO triage queue)."""
+        ...
+
+    async def list_by_status(
+        self,
+        status: ApprovalStatus,
+        *,
+        limit: int = 100,
+    ) -> list[ApprovalRecord]:
+        """List approval records filtered by lifecycle status."""
+        ...
+
+    async def claim_for_resolution(
+        self,
+        *,
+        approval_id: UUID,
+        idempotency_key: str | None,
+        request_hash: str,
+        decision: AnyApprovalDecisionType,
+        analyst_id: str,
+        analyst_role: str,
+        override_verdict: OverrideVerdictType | None,
+        override_severity: OverrideSeverityType | None,
+        edited_remediation: RemediationPlanOutput | None,
+        analyst_notes: str | None,
+        decided_at: datetime,
+    ) -> bool:
+        """Atomically transition pending -> resolving; returns True iff this caller won."""
+        ...
+
+    async def mark_resolved(
+        self,
+        *,
+        approval_id: UUID,
+        updated_state: dict[str, Any],
+        resolved_at: datetime,
+    ) -> ApprovalRecord:
+        """Mark a claimed resolving approval as immutably resolved."""
+        ...
+
+    async def reset_to_pending(self, approval_id: UUID) -> ApprovalRecord:
+        """Revert an unconsumed resolving approval back to pending during crash recovery."""
         ...
 
     async def list_for_investigation(self, investigation_id: UUID) -> list[ApprovalRecord]:
-        """Return all approval/override records for an investigation."""
+        """Return all approval/override records for an investigation ordered chronologically."""
         ...
 
 

@@ -9,13 +9,27 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from sentinel_ai.domain.schemas.alert import CanonicalAlert
-from sentinel_ai.domain.schemas.approval import AnalystDecision, InterruptPayload
+from sentinel_ai.domain.schemas.approval import (
+    AnalystDecision,
+    InterruptPayload,
+    RemediationApprovalStatus,
+    RemediationDecision,
+)
 from sentinel_ai.domain.schemas.mcp import (
     AllowlistMatch,
     CVEEnrichmentResult,
     IOCEnrichmentResult,
     SocContextResult,
     ToolProvenanceMode,
+)
+from sentinel_ai.domain.schemas.remediation import (
+    ActionStep as ActionStep,
+)
+from sentinel_ai.domain.schemas.remediation import (
+    DetectionRuleDraft as DetectionRuleDraft,
+)
+from sentinel_ai.domain.schemas.remediation import (
+    RemediationPlanOutput as RemediationPlanOutput,
 )
 
 InvestigationStatus = Literal[
@@ -233,6 +247,10 @@ class ThreatAnalysisOutput(BaseModel):
     verdict: VerdictType
     severity: InvestigationSeverity
     confidence: float = Field(ge=0.0, le=1.0)
+    original_model_verdict: VerdictType | None = None
+    original_model_severity: InvestigationSeverity | None = None
+    original_model_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    verdict_overridden_by_analyst: bool = False
     executive_summary: str = Field(min_length=1, max_length=2500)
     observed_evidence: list[EvidenceClaim] = Field(default_factory=list)
     inferred_conclusions: list[InferredConclusion] = Field(default_factory=list)
@@ -243,42 +261,6 @@ class ThreatAnalysisOutput(BaseModel):
     conflicting_signals: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     unresolved_questions: list[str] = Field(default_factory=list)
-
-
-class ActionStep(BaseModel):
-    """Human-approved containment or eradication playbook step (never auto-executed in v1)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    priority: int = Field(ge=1, le=5)
-    action: str = Field(min_length=1, max_length=600)
-    target: str = Field(min_length=1, max_length=255)
-    requires_human_approval: Literal[True] = True
-    rollback_notes: str = Field(default="", max_length=500)
-    source_chunk_id: str | None = Field(default=None, max_length=128)
-
-
-class DetectionRuleDraft(BaseModel):
-    """Draft Sigma or KQL detection rule (inert text output)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    title: str = Field(min_length=1, max_length=200)
-    format: Literal["sigma", "kql"]
-    rule_body: str = Field(min_length=1, max_length=16_384)
-    mitre_technique_ids: list[str] = Field(default_factory=list)
-    tuning_notes: str = Field(default="", max_length=1000)
-
-
-class RemediationPlanOutput(BaseModel):
-    """Stage 4 Reasoning-LLM remediation playbook and detection draft contract."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    containment_steps: list[ActionStep] = Field(default_factory=list)
-    eradication_recovery_steps: list[ActionStep] = Field(default_factory=list)
-    sigma_rules: list[DetectionRuleDraft] = Field(default_factory=list)
-    escalation_notes: str = Field(default="", max_length=1500)
 
 
 class VerificationDiff(BaseModel):
@@ -316,6 +298,10 @@ class FinalInvestigationReport(BaseModel):
     verdict: VerdictType
     severity: InvestigationSeverity
     confidence: float = Field(ge=0.0, le=1.0)
+    original_model_verdict: VerdictType | None = None
+    original_model_severity: InvestigationSeverity | None = None
+    original_model_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    verdict_overridden_by_analyst: bool = False
     executive_summary: str
     observed_evidence: list[EvidenceClaim] = Field(default_factory=list)
     inferred_conclusions: list[InferredConclusion] = Field(default_factory=list)
@@ -330,6 +316,9 @@ class FinalInvestigationReport(BaseModel):
     ioc_enrichments: list[IOCEnrichmentResult] = Field(default_factory=list)
     remediation_plan: RemediationPlanOutput | None = None
     analyst_decision: AnalystDecision | None = None
+    remediation_decision: RemediationDecision | None = None
+    remediation_approval_status: RemediationApprovalStatus = "not_required"
+    rejected_remediation_digest: str | None = Field(default=None, max_length=64)
     verification_status: Literal["verified", "degraded"] = "verified"
     limitations: list[str] = Field(default_factory=list)
     unresolved_questions: list[str] = Field(default_factory=list)
@@ -350,6 +339,8 @@ class InvestigationRecord(BaseModel):
     severity: InvestigationSeverity | None = None
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     hitl_required: bool = False
+    active_approval_id: UUID | None = None
+    remediation_approval_status: RemediationApprovalStatus = "not_required"
     interrupt_payload: InterruptPayload | None = None
     canonical_alert: CanonicalAlert | None = None
     triage_result: TriageOutput | None = None

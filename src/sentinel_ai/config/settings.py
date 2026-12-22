@@ -17,6 +17,7 @@ DispatcherBackendType = Literal["asyncio", "arq"]
 QdrantMode = Literal["embedded", "server"]
 TracingBackend = Literal["none", "otel", "langsmith", "langfuse"]
 RoleType = Literal["siem_ingestor", "soc_analyst", "soc_lead", "admin"]
+HITLPolicy = Literal["risk_gated", "always"]
 
 
 class EmbeddingSpec(BaseModel):
@@ -123,6 +124,11 @@ class Settings(BaseSettings):
     # --- Security Controls ---
     sentinel_pii_redaction_enabled: bool = True
     sentinel_internal_domains: str = "corp.local,internal,local,lan"
+
+    # --- Human-in-the-Loop (HITL) Approval Controls ---
+    sentinel_hitl_enabled: bool = True
+    sentinel_hitl_policy: HITLPolicy = "risk_gated"
+    sentinel_hitl_confidence_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
 
     # --- Persistence, Checkpointer & Cache ---
     sentinel_database_url: str = "sqlite+aiosqlite:///./data/sentinel.db"

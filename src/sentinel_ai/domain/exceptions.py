@@ -77,6 +77,41 @@ class InvalidStateTransitionError(SentinelError):
     http_status = 409
 
 
+class IdempotencyConflictError(SentinelError):
+    """Raised when an Idempotency-Key is reused for a different resource or payload."""
+
+    error_code = "ERR_IDEMPOTENCY_CONFLICT"
+    http_status = 409
+
+
+class ApprovalAlreadyDecidedError(InvalidStateTransitionError):
+    """Raised when a duplicate decision targets an already-resolved approval."""
+
+    error_code = "ERR_APPROVAL_ALREADY_DECIDED"
+    http_status = 409
+
+
+class ApprovalInProgressError(InvalidStateTransitionError):
+    """Raised when an approval is currently being resumed by an in-flight request."""
+
+    error_code = "ERR_APPROVAL_IN_PROGRESS"
+    http_status = 409
+
+
+class ApprovalGateMismatchError(InvalidStateTransitionError):
+    """Raised when a decision endpoint does not match the active approval gate type."""
+
+    error_code = "ERR_APPROVAL_GATE_MISMATCH"
+    http_status = 409
+
+
+class InvestigationTimeoutError(SentinelError):
+    """Raised when a request-scoped investigation run or resume exceeds its timeout."""
+
+    error_code = "ERR_INVESTIGATION_TIMEOUT"
+    http_status = 504
+
+
 class SecurityControlError(SentinelError):
     """Base exception for deterministic security guardrail violations."""
 
