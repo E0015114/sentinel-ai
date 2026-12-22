@@ -1,8 +1,21 @@
 # SentinelAI — Architecture Blueprint
 
-**Version:** 1.2 (Architecture Locked — Confirmed Decisions Incorporated)  
-**Status:** Architecture Locked (Phase 0 Ready)  
+**Version:** 1.3 (Phase 1 Backend & Persistence Implemented)  
+**Status:** Phase 1 Complete (FastAPI Control Plane, SQLite WAL Persistence & API-Key RBAC)  
 **Target Domain:** Tier 1–2 Security Operations Center (SOC) Alert Triage, Threat Intelligence Enrichment, MITRE ATT&CK Correlation & Guided Remediation
+
+---
+
+## 0. Current Implementation Status (Phase 0 & Phase 1)
+
+| Layer | Status | Implemented Modules & Key Decisions |
+| :--- | :--- | :--- |
+| **Config & Logging** | Implemented (Phase 0) | `config/settings.py` (`pydantic-settings`), `config/logging.py` (`structlog` with automatic secret scrubbing), `config/env_init.py` (`sentinel init-env`). |
+| **Domain Contracts & Guardrails** | Implemented (Phase 0) | Pure Pydantic schemas (`RawAlertEnvelope`, `CanonicalAlert`, `InvestigationRecord`), port protocols (`AlertRepository`, `InvestigationRepository`, `AuthProvider`), deterministic SIEM normalizers (`canonical`, `elastic_ecs`, `ms_sentinel`), IOC/SSRF/PII/Sigma/audit-chain security primitives. |
+| **SQLite Persistence** | Implemented (Phase 1) | `persistence/database.py` (async SQLAlchemy 2.0 + `aiosqlite`, SQLite WAL/FK/busy-timeout PRAGMAs, Windows-safe auto directory creation), `persistence/models.py` (`alerts`, `investigations`), `persistence/repositories.py` (`SQLAlertRepository`, `SQLInvestigationRepository`). |
+| **Application Services** | Implemented (Phase 1) | `services/alert_ingestion.py` (`AlertIngestionService`) decouples HTTP routes from DB writes — performs idempotency checks, runs Phase 0 normalization/IOC extraction, and persists alerts with a unique `queued` investigation record. |
+| **FastAPI Control Plane & RBAC** | Implemented (Phase 1) | `api/app.py` (`create_app` factory + `lifespan` + `X-Request-ID`), `api/auth.py` (`ApiKeyAuthProvider` with constant-time `hmac.compare_digest` and role enforcement), `api/errors.py` (lightweight RFC 7807 `ProblemDetails`), and `/api/v1` endpoints (`health/live`, `health/ready`, `version`, `alerts`, `investigations`, `admin/status`). |
+| **Agentic Engine, MCP, RAG, UI** | Planned (Phases 2+) | LangGraph workflow execution, background dispatchers, FastMCP servers, Qdrant hybrid RAG, and Streamlit SOC Workbench are intentionally deferred to later phases. |
 
 ---
 
