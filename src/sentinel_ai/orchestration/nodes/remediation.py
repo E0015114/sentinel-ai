@@ -136,6 +136,9 @@ def make_remediation_node(
             rag_failed_collections=rag_failed_collections,
             repair_diff=repair_diff,
             sigma_validation_errors=prior_sigma_errors if is_repair else None,
+            verdict_decision=state.get("verdict_decision"),
+            effective_verdict=state.get("effective_verdict"),
+            effective_severity=state.get("effective_severity"),
         )
 
         budget_delta = None

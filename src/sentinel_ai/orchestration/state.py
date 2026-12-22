@@ -6,9 +6,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
-from sentinel_ai.config.settings import Settings
+from sentinel_ai.config.settings import HITLPolicy, Settings
 from sentinel_ai.domain.ports.retriever import KnowledgeRetriever
 from sentinel_ai.domain.schemas.alert import CanonicalAlert
+from sentinel_ai.domain.schemas.approval import (
+    AnalystDecision,
+    RemediationApprovalStatus,
+    RemediationDecision,
+)
 from sentinel_ai.domain.schemas.investigation import (
     AllowlistConflict,
     BudgetUsage,
@@ -16,11 +21,13 @@ from sentinel_ai.domain.schemas.investigation import (
     EvidenceProvenance,
     FinalInvestigationReport,
     InvestigationPlan,
+    InvestigationSeverity,
     InvestigationStatus,
     RemediationPlanOutput,
     RetrievedChunk,
     ThreatAnalysisOutput,
     TriageOutput,
+    VerdictType,
     VerificationOutput,
 )
 from sentinel_ai.domain.schemas.mcp import (
@@ -170,10 +177,20 @@ class InvestigationState(TypedDict, total=False):
     rag_degraded: Annotated[bool, _or_bool]
     rag_failed_collections: Annotated[list[str], _append_unique_str]
 
-    # Stage 3 & 4: Reasoning outputs
+    # Stage 3 & 4: Reasoning outputs (threat_analysis remains immutable original model output)
     threat_analysis: ThreatAnalysisOutput | None
     remediation_plan: RemediationPlanOutput | None
     sigma_validation_errors: dict[str, list[str]]
+
+    # Phase 5 Human-in-the-Loop (HITL) approval gates
+    hitl_required: bool
+    verdict_decision: AnalystDecision | None
+    effective_verdict: VerdictType | None
+    effective_severity: InvestigationSeverity | None
+    remediation_decision: RemediationDecision | None
+    remediation_approval_status: RemediationApprovalStatus
+    rejected_remediation_draft: RemediationPlanOutput | None
+    rejected_remediation_digest: str | None
 
     # Stage 5: Deterministic Verification & Report
     verification_result: VerificationOutput | None
@@ -206,3 +223,5 @@ class InvestigationRuntime:
     knowledge_retriever: KnowledgeRetriever | None = None
     allowlists_path: Path = DEFAULT_ALLOWLISTS_SEED_PATH
     restore_internal_entities: bool = False
+    hitl_enabled: bool = False
+    hitl_policy: HITLPolicy = "risk_gated"

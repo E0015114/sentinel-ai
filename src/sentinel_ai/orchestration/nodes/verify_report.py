@@ -275,11 +275,60 @@ def _sanitize_report_structures(
             "allowlist_conflicts": allowlist_conflicts,
             "soc_context": soc_context,
             "remediation_plan": remediation,
+            "analyst_decision": (
+                report.analyst_decision.model_copy(
+                    update={
+                        "analyst_notes": (
+                            _clean(report.analyst_decision.analyst_notes)
+                            if report.analyst_decision.analyst_notes
+                            else None
+                        )
+                    }
+                )
+                if report.analyst_decision is not None
+                else None
+            ),
+            "remediation_decision": (
+                report.remediation_decision.model_copy(
+                    update={
+                        "analyst_notes": (
+                            _clean(report.remediation_decision.analyst_notes)
+                            if report.remediation_decision.analyst_notes
+                            else None
+                        )
+                    }
+                )
+                if report.remediation_decision is not None
+                else None
+            ),
             "limitations": [_clean(x) for x in report.limitations],
             "unresolved_questions": [_clean(x) for x in report.unresolved_questions],
             "warnings": [_clean(x) for x in report.warnings],
         }
     )
+
+
+def remediation_has_drafts(plan: RemediationPlanOutput | None) -> bool:
+    """Return True if a draft RemediationPlanOutput contains steps or detection rules."""
+    if plan is None:
+        return False
+    return bool(plan.containment_steps or plan.eradication_recovery_steps or plan.sigma_rules)
+
+
+def finalize_and_render_report(
+    report: FinalInvestigationReport,
+    *,
+    alert_title: str,
+    runtime: InvestigationRuntime,
+) -> FinalInvestigationReport:
+    """Sanitize structured report fields and render HTML-safe Markdown."""
+    sanitized = _sanitize_report_structures(report, runtime)
+    md = _render_markdown_report(
+        sanitized,
+        alert_title=_scrub_and_optionally_restore(alert_title, runtime),
+        restore_internal_entities=runtime.restore_internal_entities,
+    )
+    return sanitized.model_copy(update={"markdown_report": md})
 
 
 def _render_markdown_report(
@@ -297,6 +346,19 @@ def _render_markdown_report(
         f"- **Verdict**: `{report.verdict}`",
         f"- **Severity**: `{report.severity}`",
         f"- **Confidence**: `{report.confidence:.2f}`",
+        *(
+            [
+                f"- **Original AI Model Verdict**: `{report.original_model_verdict}`",
+                f"- **Original AI Model Severity**: `{report.original_model_severity}`",
+                f"- **Original AI Model Confidence**: `{report.original_model_confidence:.2f}`"
+                if report.original_model_confidence is not None
+                else "- **Original AI Model Confidence**: `n/a`",
+                f"- **Verdict Overridden by Analyst**: `{report.verdict_overridden_by_analyst}`",
+            ]
+            if report.original_model_verdict is not None
+            else []
+        ),
+        f"- **Remediation Approval Status**: `{report.remediation_approval_status}`",
         f"- **Verification Status**: `{report.verification_status}`",
         (
             "- **Entity Display Mode**: `protected_internal` "
@@ -443,8 +505,26 @@ def _render_markdown_report(
             ]
         )
 
-    lines.append("## Remediation Recommendations (Human Approval Required)")
-    if report.remediation_plan is not None:
+    lines.append("## Remediation Recommendations (DRAFT ONLY — Human Approval Required)")
+    lines.append(
+        "_All remediation actions remain inert drafts. No automated containment was executed._"
+    )
+    if report.remediation_approval_status == "rejected":
+        lines.append(
+            "- **Status**: Draft remediation was **rejected** by an authorized analyst; "
+            "active remediation steps were cleared."
+        )
+        if report.rejected_remediation_digest:
+            lines.append(
+                f"- **Preserved Rejected Draft Digest (SHA-256)**: "
+                f"`{report.rejected_remediation_digest}`"
+            )
+        if report.remediation_decision and report.remediation_decision.analyst_notes:
+            lines.append(
+                f"- **Rejection Rationale**: "
+                f"{_escape_md_inline(report.remediation_decision.analyst_notes)}"
+            )
+    elif report.remediation_plan is not None:
         if report.remediation_plan.containment_steps:
             lines.append("### Containment")
             for step in sorted(
@@ -478,6 +558,41 @@ def _render_markdown_report(
     else:
         lines.append("- No remediation actions required.")
     lines.append("")
+
+    if report.analyst_decision is not None or report.remediation_decision is not None:
+        lines.append("## Human-in-the-Loop Approval Decisions")
+        if report.analyst_decision is not None:
+            vd = report.analyst_decision
+            lines.extend(
+                [
+                    "### Gate 1 — Verdict Approval",
+                    f"- **Decision**: `{vd.decision}`",
+                    f"- **Actor**: `{_escape_md_inline(vd.analyst_id)}` "
+                    f"(role: `{_escape_md_inline(vd.analyst_role or 'unknown')}`)",
+                    f"- **Decided At (UTC)**: `{vd.decided_at.isoformat()}`",
+                    f"- **Model Assessment -> Final Decision**: "
+                    f"`{report.original_model_verdict or report.verdict}` / "
+                    f"`{report.original_model_severity or report.severity}` -> "
+                    f"`{report.verdict}` / `{report.severity}`",
+                ]
+            )
+            if vd.analyst_notes:
+                lines.append(f"- **Comments**: {_escape_md_inline(vd.analyst_notes)}")
+        if report.remediation_decision is not None:
+            rd = report.remediation_decision
+            lines.extend(
+                [
+                    "### Gate 2 — Remediation Approval",
+                    f"- **Decision**: `{rd.decision}` "
+                    f"(status: `{report.remediation_approval_status}`)",
+                    f"- **Actor**: `{_escape_md_inline(rd.analyst_id)}` "
+                    f"(role: `{_escape_md_inline(rd.analyst_role or 'unknown')}`)",
+                    f"- **Decided At (UTC)**: `{rd.decided_at.isoformat()}`",
+                ]
+            )
+            if rd.analyst_notes:
+                lines.append(f"- **Comments**: {_escape_md_inline(rd.analyst_notes)}")
+        lines.append("")
 
     lines.append("## Intelligence & SOC Provenance")
     if report.provenance:
@@ -1091,12 +1206,36 @@ def make_verify_and_report_node(
                 "against NVD/KEV feeds (no matching `vulnerabilities` RAG chunks retrieved)."
             )
 
+        verdict_decision = state.get("verdict_decision")
+        effective_verdict = state.get("effective_verdict") or clean_analysis.verdict
+        effective_severity = state.get("effective_severity") or clean_analysis.severity
+        overridden_by_analyst = bool(
+            verdict_decision is not None
+            and (
+                effective_verdict != clean_analysis.verdict
+                or effective_severity != clean_analysis.severity
+                or verdict_decision.decision in {"override_verdict", "reject_as_fp"}
+            )
+        )
+        needs_remediation_gate = bool(
+            runtime.hitl_enabled and remediation_has_drafts(clean_remediation)
+        )
+        rem_approval_status = (
+            "pending"
+            if needs_remediation_gate
+            else state.get("remediation_approval_status", "not_required")
+        )
+
         report = FinalInvestigationReport(
             investigation_id=inv_uuid,
             alert_id=alert_uuid,
-            verdict=clean_analysis.verdict,
-            severity=clean_analysis.severity,
+            verdict=effective_verdict,
+            severity=effective_severity,
             confidence=clean_analysis.confidence,
+            original_model_verdict=clean_analysis.verdict,
+            original_model_severity=clean_analysis.severity,
+            original_model_confidence=clean_analysis.confidence,
+            verdict_overridden_by_analyst=overridden_by_analyst,
             executive_summary=clean_analysis.executive_summary,
             observed_evidence=final_observed,
             inferred_conclusions=list(clean_analysis.inferred_conclusions),
@@ -1110,18 +1249,20 @@ def make_verify_and_report_node(
             retrieved_knowledge=list(rag_evidence),
             ioc_enrichments=ioc_enrichments,
             remediation_plan=clean_remediation,
+            analyst_decision=verdict_decision,
+            remediation_decision=state.get("remediation_decision"),
+            remediation_approval_status=rem_approval_status,
+            rejected_remediation_digest=state.get("rejected_remediation_digest"),
             verification_status="verified" if verification_status == "verified" else "degraded",
             limitations=limitations,
             unresolved_questions=unresolved_questions,
             warnings=_unique_preserve(warnings),
         )
-        report = _sanitize_report_structures(report, runtime)
-        md = _render_markdown_report(
+        report = finalize_and_render_report(
             report,
-            alert_title=_scrub_and_optionally_restore(alert.title, runtime),
-            restore_internal_entities=runtime.restore_internal_entities,
+            alert_title=alert.title,
+            runtime=runtime,
         )
-        report = report.model_copy(update={"markdown_report": md})
 
         verification = VerificationOutput(
             passed=passed,
@@ -1136,17 +1277,19 @@ def make_verify_and_report_node(
             stripped_count=len(stripped_items),
             verdict=report.verdict,
             severity=report.severity,
+            needs_remediation_gate=needs_remediation_gate,
         )
         return {
             "threat_analysis": clean_analysis,
             "remediation_plan": report.remediation_plan,
+            "remediation_approval_status": rem_approval_status,
             "ioc_enrichments": list(report.ioc_enrichments),
             "soc_context": report.soc_context,
             "sigma_validation_errors": {} if passed else sigma_errors,
             "verification_result": verification,
             "final_report": report,
             "warnings": _unique_preserve(warnings),
-            "status": "completed",
+            "status": "running" if needs_remediation_gate else "completed",
         }
 
     return verify_and_report_node

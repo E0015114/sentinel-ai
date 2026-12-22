@@ -6,12 +6,15 @@ import json
 from typing import Any
 
 from sentinel_ai.domain.schemas.alert import CanonicalAlert
+from sentinel_ai.domain.schemas.approval import AnalystDecision
 from sentinel_ai.domain.schemas.investigation import (
     AllowlistConflict,
     EvidenceItem,
+    InvestigationSeverity,
     RetrievedChunk,
     ThreatAnalysisOutput,
     TriageOutput,
+    VerdictType,
     VerificationDiff,
 )
 from sentinel_ai.domain.schemas.mcp import AllowlistMatch, IOCEnrichmentResult, SocContextResult
@@ -316,6 +319,9 @@ def build_remediation_prompts(
     rag_failed_collections: list[str] | None = None,
     repair_diff: VerificationDiff | None = None,
     sigma_validation_errors: dict[str, list[str]] | None = None,
+    verdict_decision: AnalystDecision | None = None,
+    effective_verdict: VerdictType | None = None,
+    effective_severity: InvestigationSeverity | None = None,
 ) -> tuple[str, str]:
     """Build system and user prompts for Stage 4 Reasoning-LLM Remediation & Sigma Drafting."""
     redacted_alert = redactor.redact_structure(
@@ -398,12 +404,38 @@ def build_remediation_prompts(
         if framed_rag is not None
         else ""
     )
+    analyst_section = ""
+    if verdict_decision is not None:
+        safe_notes = (
+            str(
+                redactor.redact_text(
+                    verdict_decision.analyst_notes,
+                    redaction_map=redaction_map,
+                ).redacted
+            )
+            if verdict_decision.analyst_notes
+            else ""
+        )
+        analyst_payload = {
+            "decision": verdict_decision.decision,
+            "analyst_role": verdict_decision.analyst_role,
+            "effective_verdict": effective_verdict or threat_analysis.verdict,
+            "effective_severity": effective_severity or threat_analysis.severity,
+            "analyst_notes": safe_notes,
+        }
+        analyst_section = (
+            "\n\nAuthorized Analyst Verdict Decision (authoritative guidance for draft "
+            "remediation; original model analysis above is preserved for reference):\n"
+            f"{json.dumps(analyst_payload, indent=2)}\n"
+        )
+
     failed_cols = list(rag_failed_collections or [])
     user_prompt = (
         "Produce a RemediationPlanOutput with prioritized human-approved containment/eradication "
         "steps, escalation notes, and draft Sigma YAML detection rule(s) where appropriate.\n\n"
         f"RAG Status: rag_degraded={rag_degraded}, rag_failed_collections={failed_cols}\n"
-        f"Threat Analysis:\n{json.dumps(redacted_analysis, indent=2)}\n\n"
+        f"Threat Analysis:\n{json.dumps(redacted_analysis, indent=2)}"
+        f"{analyst_section}\n\n"
         f"SOC Context:\n{json.dumps(redacted_soc, indent=2)}\n\n"
         f"Alert Telemetry:\n{framed_alert.framed_content}"
         f"{rag_section}"
