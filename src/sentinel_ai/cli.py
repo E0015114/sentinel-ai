@@ -383,13 +383,13 @@ def _run_ingest_command(args: argparse.Namespace) -> int:
 
     print(json.dumps(summary.model_dump(mode="json"), indent=2))
     has_errors = any(bool(s.errors) for s in summary.stats)
-    live_nvd_failed = (
+    live_nvd_incomplete = (
         options.live
         and "nvd" in sources
         and manifest is not None
-        and manifest.nvd_sync.last_attempt_status in {"failed", "interrupted"}
+        and manifest.nvd_sync.last_attempt_status in {"failed", "interrupted", "truncated"}
     )
-    return 1 if (has_errors or live_nvd_failed) else 0
+    return 1 if (has_errors or live_nvd_incomplete) else 0
 
 
 async def _run_rag_search_command(args: argparse.Namespace) -> int:
@@ -459,7 +459,14 @@ async def _run_rag_eval_command(args: argparse.Namespace) -> int:
         if args.auto_ingest and any(
             store.count_points(col) == 0 for col in ALL_KNOWLEDGE_COLLECTIONS
         ):
-            IngestionManager(store, settings=settings).run(IngestionOptions())
+            auto_summary = IngestionManager(store, settings=settings).run(IngestionOptions())
+            if any(bool(s.errors) for s in auto_summary.stats):
+                print(
+                    "Auto-ingestion reported errors; aborting rag-eval:\n"
+                    + json.dumps(auto_summary.model_dump(mode="json"), indent=2),
+                    file=sys.stderr,
+                )
+                return 1
         retriever = QdrantKnowledgeRetriever(store, owns_store=False)
         report = await evaluate_retrieval(
             retriever,

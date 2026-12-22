@@ -641,3 +641,83 @@ def test_cli_ingest_returns_nonzero_on_errors_and_rag_eval_checks_all_collection
     rc_rel_fail = cli.main(["rag-eval", "--min-relevance", "1.01"])
     capsys.readouterr()
     assert rc_rel_fail == 1
+
+    # 4. Truncated live NVD sync returns non-zero exit code while keeping summary visible
+    import httpx
+
+    from sentinel_ai.rag.ingestion.feed_client import FeedHttpClient
+
+    def _truncated_nvd_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "resultsPerPage": 1,
+                "startIndex": 0,
+                "totalResults": 2,
+                "version": "2.0",
+                "vulnerabilities": [
+                    {
+                        "cve": {
+                            "id": "CVE-2026-9991",
+                            "published": "2026-12-01T00:00:00.000",
+                            "lastModified": "2026-12-20T00:00:00.000",
+                            "descriptions": [{"lang": "en", "value": "Truncated NVD entry."}],
+                        }
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "sentinel_ai.rag.ingestion.manager.FeedHttpClient",
+        lambda nvd_api_key=None: FeedHttpClient(
+            nvd_api_key=nvd_api_key,
+            transport=httpx.MockTransport(_truncated_nvd_handler),
+            nvd_delay_sec=0.0,
+            sleep_fn=lambda _s: None,
+        ),
+    )
+    rc_trunc = cli.main(["ingest", "--sources", "nvd", "--live", "--nvd-max-results", "1"])
+    trunc_out = capsys.readouterr().out
+    parsed_trunc = json.loads(trunc_out)
+    assert rc_trunc == 1
+    assert parsed_trunc["stats"][0]["documents_seen"] == 1
+
+    # 5. rag-eval --auto-ingest aborts with exit code 1 if auto-ingestion reports errors
+    empty_settings = _make_settings(tmp_path, "cli_auto_fail")
+    monkeypatch.setattr(cli, "load_settings", lambda: empty_settings)
+
+    from sentinel_ai.rag.ingestion.manager import IngestionSummary
+    from sentinel_ai.rag.models import IngestionStats
+
+    eval_called = {"called": False}
+
+    async def _fail_if_eval_runs(*_a: Any, **_kw: Any) -> Any:
+        eval_called["called"] = True
+        raise AssertionError("evaluate_retrieval should not run after auto-ingest error")
+
+    monkeypatch.setattr(
+        "sentinel_ai.rag.ingestion.manager.IngestionManager.run",
+        lambda _self, _opts=None: IngestionSummary(
+            started_at="2026-12-22T00:00:00+00:00",
+            completed_at="2026-12-22T00:00:01+00:00",
+            embedding_provider="hash_test",
+            embedding_model="deterministic-hash-v1",
+            embedding_dim=128,
+            sparse_provider="bm25_cyber",
+            stats=[
+                IngestionStats(
+                    source_name="sigma",
+                    collection="playbooks_rules",
+                    errors=["Simulated auto-ingest failure"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr("sentinel_ai.rag.evaluation.evaluate_retrieval", _fail_if_eval_runs)
+
+    rc_auto_fail = cli.main(["rag-eval", "--auto-ingest"])
+    auto_err = capsys.readouterr().err
+    assert rc_auto_fail == 1
+    assert eval_called["called"] is False
+    assert "Auto-ingestion reported errors" in auto_err
