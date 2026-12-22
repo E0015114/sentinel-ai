@@ -235,7 +235,7 @@ class InvestigationRunnerService:
                     soc_client=mcp_ctx.soc_client,
                     redactor=Redactor(
                         internal_domains=self._settings.get_internal_domains(),
-                        enabled=self._settings.sentinel_pii_redaction_enabled,
+                        mask_pii=self._settings.sentinel_pii_redaction_enabled,
                     ),
                     budget_tracker=BudgetTracker(
                         max_tokens=self._settings.sentinel_max_tokens_per_investigation,

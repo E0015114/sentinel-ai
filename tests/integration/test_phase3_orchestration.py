@@ -984,3 +984,63 @@ async def test_sigma_markdown_fence_breakout_and_ioc_soc_sanitization(tmp_path: 
     assert secret_key not in internal_report.soc_context.allowlist_hits[0]
     assert secret_key not in internal_report.ioc_enrichments[0].defanged_value
     assert secret_key not in internal_report.markdown_report
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("pii_redaction_enabled", [True, False])
+async def test_secret_scrubbing_always_enforced_regardless_of_pii_setting(
+    tmp_path: Path,
+    pii_redaction_enabled: bool,
+) -> None:
+    """Known secrets are always removed whether SENTINEL_PII_REDACTION_ENABLED is true or false."""
+    secret_key = "AKIAIOSFODNN7EXAMPLE"
+    env = RawAlertEnvelope(
+        source_system="canonical",
+        external_alert_id=f"SEC-PII-TOGGLE-{pii_redaction_enabled}",
+        payload={
+            "title": "Suspicious Beacon With Embedded Credential",
+            "description": (
+                f"Host wks-jdoe-104.corp.local (10.30.12.104) sent {secret_key} to 185.220.101.45."
+            ),
+            "severity": "high",
+            "timestamp": "2026-12-20T14:22:10Z",
+            "host": {"hostname": "wks-jdoe-104.corp.local", "internal_ips": ["10.30.12.104"]},
+            "network": {"src_ip": "10.30.12.104", "dst_ip": "185.220.101.45"},
+        },
+    )
+    settings = _make_settings(
+        tmp_path / f"pii_{pii_redaction_enabled}.db",
+        mock_fallback=True,
+    ).model_copy(update={"sentinel_pii_redaction_enabled": pii_redaction_enabled})
+
+    llm_runner = FakeStructuredLLMRunner(_standard_c2_handler)
+    runner = InvestigationRunnerService(
+        settings,
+        llm_runner=llm_runner,
+        mcp_transport="in_process",
+    )
+    try:
+        out = await runner.run_for_raw_alert(env, restore_internal_entities=False)
+        assert out.report is not None
+        # Mandatory secret scrubbing ALWAYS holds regardless of PII setting
+        for call in llm_runner.calls:
+            assert secret_key not in call["user_prompt"]
+        assert secret_key not in out.report.markdown_report
+        assert secret_key not in out.report.model_dump_json()
+
+        # PII/internal masking follows sentinel_pii_redaction_enabled
+        report_json = out.report.model_dump_json()
+        if pii_redaction_enabled:
+            assert "wks-jdoe-104.corp.local" not in llm_runner.calls[0]["user_prompt"]
+            assert "10.30.12.104" not in llm_runner.calls[0]["user_prompt"]
+            assert "wks-jdoe-104.corp.local" not in report_json
+            assert "10.30.12.104" not in report_json
+            assert "wks-jdoe-104.corp.local" not in out.report.markdown_report
+        else:
+            assert "wks-jdoe-104.corp.local" in llm_runner.calls[0]["user_prompt"]
+            assert "10.30.12.104" in llm_runner.calls[0]["user_prompt"]
+            assert "wks-jdoe-104.corp.local" in report_json
+            assert "10.30.12.104" in report_json
+            assert "wks-jdoe-104.corp.local" in out.report.markdown_report
+    finally:
+        await runner.close()

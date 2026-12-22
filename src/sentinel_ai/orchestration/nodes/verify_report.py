@@ -45,9 +45,17 @@ def _unique_preserve(items: list[str]) -> list[str]:
 
 
 def _scrub_and_optionally_restore(text: str, runtime: InvestigationRuntime) -> str:
-    """Permanently scrub any secret pattern; restore internal entities ONLY if protected."""
+    """Always scrub secrets permanently; mask/restore internal entities per policy."""
+    # Mandatory permanent secret scrubbing (independent of PII redaction setting)
+    secret_scrubbed, _ = Redactor.scrub_secrets_only(text)
+    if not runtime.redactor.mask_pii_enabled:
+        return secret_scrubbed
+
     redacted = str(
-        runtime.redactor.redact_text(text, redaction_map=runtime.redaction_map).redacted
+        runtime.redactor.redact_text(
+            secret_scrubbed,
+            redaction_map=runtime.redaction_map,
+        ).redacted
     )
     if not runtime.restore_internal_entities:
         return redacted
@@ -79,12 +87,19 @@ def _clean_internal_field(
     runtime: InvestigationRuntime,
     prefer_redactor_match: bool = False,
 ) -> str:
-    """Scrub secrets permanently; mask structured internal metadata unless protected report."""
+    """Always scrub secrets permanently; mask internal metadata per PII/protected policy."""
+    secret_scrubbed, _ = Redactor.scrub_secrets_only(value)
+    if not runtime.redactor.mask_pii_enabled:
+        return secret_scrubbed
+
     redacted = str(
-        runtime.redactor.redact_text(value, redaction_map=runtime.redaction_map).redacted
+        runtime.redactor.redact_text(
+            secret_scrubbed,
+            redaction_map=runtime.redaction_map,
+        ).redacted
     )
     if not runtime.restore_internal_entities:
-        if prefer_redactor_match and redacted != value:
+        if prefer_redactor_match and redacted != secret_scrubbed:
             return redacted
         if not redacted:
             return redacted

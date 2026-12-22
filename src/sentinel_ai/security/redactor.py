@@ -84,8 +84,9 @@ class RedactionResult:
 
 
 class Redactor:
-    """Scrubs secrets permanently and masks internal PII/assets reversibly.
+    """Scrubs secrets permanently (always enabled) and masks internal PII/assets reversibly.
 
+    Secret & SSN scrubbing is ALWAYS enforced even when PII masking (`mask_pii`) is disabled.
     Public attacker IOCs (globally routable IPs, external domains, hashes) are preserved
     so downstream LLM correlation retains full threat context.
     """
@@ -95,8 +96,9 @@ class Redactor:
         *,
         internal_domains: tuple[str, ...] = DEFAULT_INTERNAL_DOMAINS,
         enabled: bool = True,
+        mask_pii: bool | None = None,
     ) -> None:
-        self._enabled = enabled
+        self._mask_pii = enabled if mask_pii is None else mask_pii
         suffixes = sorted(
             {d.strip().lower().lstrip(".") for d in internal_domains if d.strip()},
             key=len,
@@ -110,27 +112,20 @@ class Redactor:
         else:
             self._internal_host_pattern = None
 
-    def redact_text(
-        self,
-        text: str,
-        *,
-        redaction_map: RedactionMap | None = None,
-    ) -> RedactionResult:
-        """Redact secrets and internal PII from a single string."""
-        rmap = redaction_map if redaction_map is not None else RedactionMap()
-        if not self._enabled or not text:
-            return RedactionResult(
-                redacted=text,
-                redaction_map=rmap,
-                secrets_scrubbed_count=0,
-                pii_masked_count=0,
-            )
+    @property
+    def mask_pii_enabled(self) -> bool:
+        """Whether reversible PII / internal hostname / internal IP masking is enabled."""
+        return self._mask_pii
+
+    @staticmethod
+    def scrub_secrets_only(text: str) -> tuple[str, int]:
+        """Permanently scrub secrets and SSNs from text (always irreversible)."""
+        if not text:
+            return text, 0
 
         secrets_count = 0
-        pii_count = 0
         current = text
 
-        # 1. Permanent secret scrubbing (irreversible)
         for name, pattern in _SECRET_PATTERNS:
             if name == "inline_credential":
 
@@ -149,13 +144,42 @@ class Redactor:
 
                 current = pattern.sub(_replace_secret, current)
 
-        # 2. Permanent SSN scrubbing (irreversible)
         def _replace_ssn(_match: re.Match[str]) -> str:
             nonlocal secrets_count
             secrets_count += 1
             return SSN_PLACEHOLDER
 
         current = _SSN_PATTERN.sub(_replace_ssn, current)
+        return current, secrets_count
+
+    def redact_text(
+        self,
+        text: str,
+        *,
+        redaction_map: RedactionMap | None = None,
+    ) -> RedactionResult:
+        """Always scrub secrets permanently; mask internal PII reversibly when enabled."""
+        rmap = redaction_map if redaction_map is not None else RedactionMap()
+        if not text:
+            return RedactionResult(
+                redacted=text,
+                redaction_map=rmap,
+                secrets_scrubbed_count=0,
+                pii_masked_count=0,
+            )
+
+        # 1 & 2. Mandatory permanent secret and SSN scrubbing (NEVER disabled)
+        current, secrets_count = self.scrub_secrets_only(text)
+
+        if not self._mask_pii:
+            return RedactionResult(
+                redacted=current,
+                redaction_map=rmap,
+                secrets_scrubbed_count=secrets_count,
+                pii_masked_count=0,
+            )
+
+        pii_count = 0
 
         # 3. Reversible email masking
         def _replace_email(match: re.Match[str]) -> str:
@@ -199,15 +223,8 @@ class Redactor:
         *,
         redaction_map: RedactionMap | None = None,
     ) -> RedactionResult:
-        """Recursively redact a JSON-compatible dict/list structure with shared token map."""
+        """Recursively scrub secrets (always) and mask internal PII (when enabled)."""
         rmap = redaction_map if redaction_map is not None else RedactionMap()
-        if not self._enabled:
-            return RedactionResult(
-                redacted=data,
-                redaction_map=rmap,
-                secrets_scrubbed_count=0,
-                pii_masked_count=0,
-            )
 
         total_secrets = 0
         total_pii = 0
