@@ -6,7 +6,12 @@ import streamlit as st
 
 from sentinel_ai.api.schemas import AuthMeResponse
 from sentinel_ai.domain.schemas.audit import AuditEventRecord
-from sentinel_ai.domain.schemas.investigation import InvestigationRecord
+from sentinel_ai.domain.schemas.investigation import (
+    EvidenceItem,
+    EvidenceProvenance,
+    InvestigationRecord,
+    RetrievedChunk,
+)
 from sentinel_ai.ui.api_client import APIConnectionError, APIProblemError
 from sentinel_ai.ui.models import (
     PIPELINE_STAGES,
@@ -240,6 +245,341 @@ def _render_verdict_summary(record: InvestigationRecord) -> None:
             )
             st.markdown(report.markdown_report, unsafe_allow_html=False)
 
+    if analysis is not None and analysis.attack_timeline:
+        st.markdown("##### Reconstructed Attack Timeline", unsafe_allow_html=False)
+        for ev in analysis.attack_timeline:
+            refs = ", ".join(f"`{r}`" for r in ev.evidence_refs)
+            st.markdown(
+                f"- `{ev.timestamp}` — {ev.description}" + (f" ({refs})" if refs else ""),
+                unsafe_allow_html=False,
+            )
+
+    limitations = list(
+        report.limitations
+        if report is not None
+        else (analysis.limitations if analysis is not None else [])
+    )
+    unresolved = list(
+        report.unresolved_questions
+        if report is not None
+        else (analysis.unresolved_questions if analysis is not None else [])
+    )
+    if limitations or unresolved:
+        c_lim, c_unres = st.columns(2)
+        with c_lim:
+            if limitations:
+                st.markdown("##### Limitations", unsafe_allow_html=False)
+                for item in limitations:
+                    st.markdown(f"- {item}", unsafe_allow_html=False)
+        with c_unres:
+            if unresolved:
+                st.markdown("##### Unresolved Questions", unsafe_allow_html=False)
+                for q in unresolved:
+                    st.markdown(f"- {q}", unsafe_allow_html=False)
+
+
+def _render_mitre_and_cves_tab(record: InvestigationRecord) -> None:
+    report = record.final_report
+    analysis = record.threat_analysis
+    mitre_items = (
+        report.mitre_mappings
+        if report is not None
+        else (analysis.mitre_mappings if analysis is not None else [])
+    )
+    cve_items = (
+        report.cve_correlations
+        if report is not None
+        else (analysis.cve_correlations if analysis is not None else [])
+    )
+
+    st.subheader("MITRE ATT&CK Mappings")
+    if not mitre_items:
+        st.caption("No validated MITRE ATT&CK mappings recorded.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Technique ID": m.technique_id,
+                    "Technique": m.technique_name,
+                    "Tactic": m.tactic,
+                    "Confidence": format_confidence(m.confidence),
+                    "Evidence Refs": ", ".join(m.evidence_refs),
+                    "RAG Chunk": m.rag_chunk_id or "—",
+                }
+                for m in mitre_items
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.subheader("CVE / KEV Correlations")
+    if not cve_items:
+        st.caption("No CVE correlations recorded.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "CVE ID": c.cve_id,
+                    "CISA KEV": "Yes" if c.is_kev else "No",
+                    "CVSS": c.cvss_score if c.cvss_score is not None else "—",
+                    "Relevance": c.relevance,
+                    "RAG Chunk": c.rag_chunk_id or "—",
+                }
+                for c in cve_items
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def _render_ioc_and_soc_tab(record: InvestigationRecord) -> None:
+    report = record.final_report
+    iocs = report.ioc_enrichments if report is not None else record.ioc_enrichments
+    soc = report.soc_context if report is not None else record.soc_context
+
+    st.subheader("IOC Enrichment Results (Defanged)")
+    if not iocs:
+        st.caption("No external public IOC enrichments recorded.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "IOC ID": i.ioc_id,
+                    "Type": i.ioc_type,
+                    "Defanged Indicator": i.defanged_value,
+                    "Verdict": i.verdict,
+                    "Risk Score": i.risk_score,
+                    "Mock": "Yes" if i.is_mock else "No",
+                    "Cached": "Yes" if i.cached else "No",
+                }
+                for i in iocs
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        for ioc in iocs:
+            if ioc.provider_hits:
+                with st.expander(
+                    f"Provider Hits — {ioc.ioc_id} ({ioc.defanged_value})",
+                    expanded=False,
+                ):
+                    for hit in ioc.provider_hits:
+                        mock_tag = " [mock]" if hit.is_mock else ""
+                        st.markdown(
+                            f"- **{hit.provider}**{mock_tag}: `{hit.verdict}` "
+                            f"(conf={format_confidence(hit.confidence)}) — {hit.summary}",
+                            unsafe_allow_html=False,
+                        )
+
+    st.subheader("Internal SOC Context")
+    if soc is None:
+        st.caption("No internal SOC asset context recorded.")
+    else:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Asset ID", soc.asset_id or "—")
+        c2.metric("Criticality", soc.asset_criticality.upper())
+        c3.metric("Owner Team", soc.owner_team or "—")
+        c4.metric("Recent Alerts (24h)", soc.recent_alert_count_24h)
+        if soc.allowlist_hits:
+            st.markdown(
+                "**Allowlist Hits:** " + ", ".join(f"`{h}`" for h in soc.allowlist_hits),
+                unsafe_allow_html=False,
+            )
+
+
+def _render_evidence_and_provenance_tab(record: InvestigationRecord) -> None:
+    report = record.final_report
+    evidence_items: list[EvidenceItem] = (
+        list(report.evidence_items) if report is not None else list(record.evidence_items)
+    )
+    provenance: list[EvidenceProvenance] = (
+        list(report.provenance) if report is not None else list(record.provenance)
+    )
+
+    st.subheader("Collected Evidence")
+    if not evidence_items:
+        st.caption("No normalized evidence records persisted yet.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Evidence ID": ev.evidence_id,
+                    "Category": ev.category,
+                    "Source": ev.source,
+                    "Summary": ev.summary,
+                    "Mock": "Yes" if ev.is_mock else "No",
+                    "Observed": format_timestamp(ev.observed_at),
+                }
+                for ev in evidence_items
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.subheader("Source & Tool Provenance")
+    if not provenance:
+        st.caption("No tool or RAG provenance records persisted yet.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Server": p.server,
+                    "Tool": p.tool,
+                    "Source": p.source,
+                    "Mode": p.mode,
+                    "OK": "Yes" if p.ok else "No",
+                    "Mock": "Yes" if p.is_mock else "No",
+                    "Cached": "Yes" if p.cached else "No",
+                    "Latency (ms)": p.latency_ms,
+                    "Note / Error": p.error_message or p.note or "—",
+                }
+                for p in provenance
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def _render_rag_and_remediation_tab(record: InvestigationRecord) -> None:
+    report = record.final_report
+    chunks: list[RetrievedChunk] = (
+        list(report.retrieved_knowledge)
+        if report is not None
+        else list(record.retrieved_knowledge)
+    )
+    plan = report.remediation_plan if report is not None else record.remediation_plan
+
+    st.subheader("RAG-Retrieved Knowledge")
+    if not chunks:
+        st.caption("No RAG knowledge chunks recorded (RAG disabled, degraded, or not yet run).")
+    else:
+        collections = sorted({c.collection for c in chunks})
+        selected_col = st.selectbox(
+            "Filter Knowledge Collection",
+            options=["all", *collections],
+            key=f"rag_col_filter_{record.investigation_id}",
+        )
+        filtered = (
+            chunks if selected_col == "all" else [c for c in chunks if c.collection == selected_col]
+        )
+        for chunk in filtered:
+            syn_badge = " · [synthetic]" if chunk.is_synthetic else ""
+            with st.expander(
+                f"[{chunk.collection}] {chunk.external_id} — {chunk.title} "
+                f"(score={chunk.score:.3f}{syn_badge})",
+                expanded=False,
+            ):
+                st.caption(
+                    f"Chunk `{chunk.chunk_id}` · Source: `{chunk.source}` · "
+                    f"Version: `{chunk.document_version}`"
+                )
+                st.markdown(chunk.content, unsafe_allow_html=False)
+
+    st.subheader("Draft Remediation & Detection Recommendations")
+    st.caption(
+        f"Approval Status: `{record.remediation_approval_status}` "
+        "(Draft only — SentinelAI never auto-executes remediation actions)."
+    )
+    if report is not None and report.rejected_remediation_digest:
+        st.warning(
+            f"Draft remediation was rejected by analyst "
+            f"(preserved digest: `{report.rejected_remediation_digest[:16]}...`)."
+        )
+    if plan is None:
+        st.caption("No active draft remediation plan.")
+        return
+
+    if plan.containment_steps:
+        st.markdown("##### Containment Steps", unsafe_allow_html=False)
+        for step in plan.containment_steps:
+            st.markdown(
+                f"- **P{step.priority}** (`{step.target}`): {step.action}  \n"
+                f"  *Requires human approval: `{step.requires_human_approval}`*",
+                unsafe_allow_html=False,
+            )
+    if plan.eradication_recovery_steps:
+        st.markdown("##### Eradication & Recovery Steps", unsafe_allow_html=False)
+        for step in plan.eradication_recovery_steps:
+            st.markdown(
+                f"- **P{step.priority}** (`{step.target}`): {step.action}",
+                unsafe_allow_html=False,
+            )
+    if plan.sigma_rules:
+        st.markdown("##### Detection Rule Drafts", unsafe_allow_html=False)
+        for rule in plan.sigma_rules:
+            st.markdown(f"**{rule.title}** (`{rule.format}`)", unsafe_allow_html=False)
+            st.code(rule.rule_body, language="yaml" if rule.format == "sigma" else "text")
+            if rule.tuning_notes:
+                st.caption(f"Tuning notes: {rule.tuning_notes}")
+    if plan.escalation_notes:
+        st.markdown(f"**Escalation Notes:** {plan.escalation_notes}", unsafe_allow_html=False)
+
+
+def _render_audit_history_tab(
+    investigation_id: str,
+    events: list[AuditEventRecord],
+    auth: AuthMeResponse,
+) -> None:
+    st.subheader("Tamper-Evident Audit History")
+
+    if auth.capabilities.can_verify_audit:
+        if st.button(
+            "Verify SHA-256 Audit Chain Integrity",
+            key=f"verify_audit_{investigation_id}",
+            type="primary",
+        ):
+            client = get_api_client()
+            try:
+                res = client.verify_audit_chain(investigation_id)
+            except (APIProblemError, APIConnectionError) as exc:
+                render_api_error(exc)
+            else:
+                if res.valid:
+                    st.success(
+                        f"Audit chain VALID ({res.event_count} hash-chained event(s) verified)."
+                    )
+                else:
+                    st.error(
+                        f"Audit chain INTEGRITY FAILURE at seq={res.broken_at_seq}: "
+                        f"{res.reason or 'hash mismatch'}"
+                    )
+    else:
+        st.caption(
+            "Audit hash-chain cryptographic verification (`GET /api/v1/admin/audit/verify/{id}`) "
+            "requires `soc_lead` or `admin`."
+        )
+
+    if not events:
+        st.caption("No audit events recorded yet.")
+        return
+
+    st.dataframe(
+        [
+            {
+                "Seq": ev.seq_id,
+                "Timestamp": format_timestamp(ev.created_at),
+                "Actor": ev.actor_id,
+                "Stage": ev.stage_name,
+                "Event Type": ev.event_type,
+                "Summary": summarize_event_for_feed(ev),
+                "Event Hash": f"{ev.event_hash[:12]}...",
+            }
+            for ev in events
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    with st.expander("Inspect Raw Hash-Chained Audit Payloads", expanded=False):
+        for ev in events:
+            st.markdown(
+                f"**#{ev.seq_id} · `{ev.event_type}` ({ev.stage_name})** · "
+                f"actor=`{ev.actor_id}` · prev=`{ev.prev_hash[:12]}` · hash=`{ev.event_hash[:12]}`",
+                unsafe_allow_html=False,
+            )
+            if ev.payload:
+                st.json(ev.payload)
+
 
 def render_investigation_workspace(auth: AuthMeResponse, investigation_id: str) -> None:
     """Render the Investigation Workspace with live SSE monitor, HITL gate, and summary."""
@@ -298,8 +638,29 @@ def render_investigation_workspace(auth: AuthMeResponse, investigation_id: str) 
         render_active_hitl_gate(approvals_resp.items, auth)
 
     st.divider()
-    _render_verdict_summary(record)
-
-    st.divider()
-    st.subheader("Approval History")
-    render_approval_history(approvals_resp.items)
+    tab_sum, tab_mitre, tab_ioc, tab_ev, tab_rag, tab_ap, tab_audit = st.tabs(
+        [
+            "Summary & Verdict",
+            "MITRE & CVEs",
+            "IOC & SOC Context",
+            "Evidence & Provenance",
+            "RAG & Remediation",
+            f"Approvals ({len(approvals_resp.items)})",
+            f"Audit History ({len(audit_resp.items)})",
+        ]
+    )
+    with tab_sum:
+        _render_verdict_summary(record)
+    with tab_mitre:
+        _render_mitre_and_cves_tab(record)
+    with tab_ioc:
+        _render_ioc_and_soc_tab(record)
+    with tab_ev:
+        _render_evidence_and_provenance_tab(record)
+    with tab_rag:
+        _render_rag_and_remediation_tab(record)
+    with tab_ap:
+        st.subheader("Approval History")
+        render_approval_history(approvals_resp.items)
+    with tab_audit:
+        _render_audit_history_tab(investigation_id, audit_resp.items, auth)

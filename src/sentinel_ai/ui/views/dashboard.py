@@ -92,6 +92,16 @@ def render_dashboard_view(auth: AuthMeResponse) -> None:
         st.info("No investigations match the current filters. Submit an alert to begin.")
         return
 
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Total Shown", len(items))
+    k2.metric("Queued / Running", sum(1 for r in items if r.status in {"queued", "running"}))
+    k3.metric("Awaiting Approval", sum(1 for r in items if r.status == "awaiting_approval"))
+    k4.metric("Completed", sum(1 for r in items if r.status == "completed"))
+    k5.metric(
+        "Failed / Retryable",
+        sum(1 for r in items if r.status in {"failed", "failed_retryable"}),
+    )
+
     st.caption(f"Showing {len(items)} investigation(s) (newest updated first)")
 
     for rec in items:
