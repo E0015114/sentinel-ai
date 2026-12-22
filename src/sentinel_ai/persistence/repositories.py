@@ -223,11 +223,19 @@ class SQLAlertRepository:
         *,
         limit: int = 50,
         cursor: str | None = None,
+        severity: str | None = None,
+        source_system: str | None = None,
     ) -> list[CanonicalAlert]:
-        """Return recent alerts ordered newest first."""
+        """Return recent alerts ordered newest first, optionally filtered by severity/source."""
         stmt = select(AlertORM).order_by(AlertORM.created_at.desc()).limit(limit)
         if cursor:
             stmt = stmt.where(AlertORM.alert_id < cursor)
+        if severity:
+            stmt = stmt.where(func.lower(AlertORM.source_severity) == severity.strip().lower())
+        if source_system:
+            stmt = stmt.where(
+                func.lower(AlertORM.source_system) == source_system.strip().lower()
+            )
         rows = (await self._session.execute(stmt)).scalars().all()
         return [_alert_from_orm(row) for row in rows]
 
@@ -381,12 +389,23 @@ class SQLInvestigationRepository:
         self,
         *,
         status: InvestigationStatus | None = None,
+        severity: str | None = None,
         limit: int = 50,
     ) -> list[InvestigationRecord]:
-        """List recent investigations, optionally filtered by status."""
-        stmt = select(InvestigationORM).order_by(InvestigationORM.updated_at.desc()).limit(limit)
+        """List recent investigations filtered optionally by status and severity."""
+        stmt = (
+            select(InvestigationORM)
+            .order_by(InvestigationORM.updated_at.desc())
+            .limit(limit)
+        )
         if status is not None:
             stmt = stmt.where(InvestigationORM.status == status)
+        if severity:
+            normalized_sev = severity.strip().lower()
+            stmt = stmt.outerjoin(AlertORM, InvestigationORM.alert_id == AlertORM.alert_id).where(
+                func.lower(func.coalesce(InvestigationORM.severity, AlertORM.source_severity))
+                == normalized_sev
+            )
         rows = (await self._session.execute(stmt)).scalars().all()
         return [_investigation_from_orm(row) for row in rows]
 

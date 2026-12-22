@@ -1,14 +1,19 @@
-"""Investigation read, execution, HITL approval, and audit endpoints (/api/v1/investigations)."""
+"""Investigation read, execution, SSE streaming, HITL approval, and audit endpoints."""
 
 from __future__ import annotations
 
-from typing import Annotated
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from sentinel_ai.api.dependencies import (
     get_approval_service,
+    get_db_manager,
+    get_event_bus,
     get_investigation_repository,
     get_investigation_runner,
     require_roles,
@@ -17,25 +22,68 @@ from sentinel_ai.api.schemas import (
     ApprovalDecisionResponse,
     ApprovalListResponse,
     AuditEventListResponse,
+    InvestigationEventsBatchResponse,
     InvestigationListResponse,
     InvestigationRunResponse,
+    InvestigationStartResponse,
     RemediationApprovalRequest,
     VerdictApprovalRequest,
 )
 from sentinel_ai.domain.exceptions import ResourceNotFoundError
 from sentinel_ai.domain.ports.auth import AuthContext, Role
+from sentinel_ai.domain.schemas.alert import SeverityLevel
+from sentinel_ai.domain.schemas.audit import AuditEventRecord
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord, InvestigationStatus
-from sentinel_ai.persistence.repositories import SQLInvestigationRepository
+from sentinel_ai.persistence.database import DatabaseManager
+from sentinel_ai.persistence.repositories import (
+    SQLAuditRepository,
+    SQLInvestigationRepository,
+)
 from sentinel_ai.services.approval_service import ApprovalService
+from sentinel_ai.services.event_bus import InvestigationEventBus
 from sentinel_ai.services.investigation_runner import InvestigationRunnerService
 
 router = APIRouter(prefix="/investigations", tags=["investigations"])
+
+DEFAULT_SSE_HEARTBEAT_SEC = 15.0
+_ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running"})
+_STREAM_STOP_EVENTS: frozenset[str] = frozenset(
+    {
+        "approval_required",
+        "investigation_completed",
+        "investigation_failed",
+        "investigation_cancelled",
+    }
+)
 
 _ANALYST_ROLES = require_roles(
     Role.SOC_ANALYST,
     Role.SOC_LEAD,
     Role.ADMIN,
 )
+
+
+def _parse_last_event_id(raw: str | None) -> int:
+    if not raw:
+        return 0
+    cleaned = raw.strip()
+    if cleaned.isdigit():
+        return int(cleaned)
+    return 0
+
+
+def _format_sse_event(event: AuditEventRecord) -> str:
+    payload_json = event.model_dump_json()
+    return f"id: {event.seq_id}\nevent: {event.event_type}\ndata: {payload_json}\n\n"
+
+
+def _wants_json_events(request: Request, explicit_format: Literal["sse", "json"] | None) -> bool:
+    if explicit_format == "json":
+        return True
+    if explicit_format == "sse":
+        return False
+    accept = request.headers.get("accept", "").lower()
+    return "application/json" in accept and "text/event-stream" not in accept
 
 
 @router.get("", response_model=InvestigationListResponse)
@@ -45,10 +93,15 @@ async def list_investigations(
         SQLInvestigationRepository, Depends(get_investigation_repository)
     ],
     status: Annotated[InvestigationStatus | None, Query()] = None,
+    severity: Annotated[SeverityLevel | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> InvestigationListResponse:
-    """List persisted investigations, optionally filtered by status."""
-    items = await investigation_repo.list_recent(status=status, limit=limit)
+    """List persisted investigations, optionally filtered by status and severity."""
+    items = await investigation_repo.list_recent(
+        status=status,
+        severity=severity,
+        limit=limit,
+    )
     return InvestigationListResponse(items=items, count=len(items))
 
 
@@ -70,6 +123,30 @@ async def get_investigation(
     return record
 
 
+@router.post(
+    "/{investigation_id}/start",
+    response_model=InvestigationStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_investigation(
+    investigation_id: UUID,
+    auth: Annotated[AuthContext, Depends(_ANALYST_ROLES)],
+    runner: Annotated[InvestigationRunnerService, Depends(get_investigation_runner)],
+) -> InvestigationStartResponse:
+    """Start or retry a queued/failed_retryable investigation asynchronously (202 Accepted)."""
+    outcome = await runner.start_for_investigation_id(
+        investigation_id,
+        actor_id=auth.principal_id,
+    )
+    return InvestigationStartResponse(
+        investigation_id=outcome.record.investigation_id,
+        status=outcome.record.status,
+        correlation_id=outcome.correlation_id,
+        retry_mode=outcome.retry_mode,
+        stream_url=f"/api/v1/investigations/{outcome.record.investigation_id}/events",
+    )
+
+
 @router.post("/{investigation_id}/run", response_model=InvestigationRunResponse)
 async def run_investigation(
     investigation_id: UUID,
@@ -85,6 +162,134 @@ async def run_investigation(
         investigation=outcome.record,
         pending_approval=outcome.pending_approval,
         correlation_id=outcome.correlation_id,
+    )
+
+
+@router.get("/{investigation_id}/events", response_model=None)
+async def stream_investigation_events(
+    investigation_id: UUID,
+    request: Request,
+    _auth: Annotated[AuthContext, Depends(_ANALYST_ROLES)],
+    db_manager: Annotated[DatabaseManager, Depends(get_db_manager)],
+    event_bus: Annotated[InvestigationEventBus, Depends(get_event_bus)],
+    after_seq: Annotated[int, Query(ge=0)] = 0,
+    format: Annotated[Literal["sse", "json"] | None, Query()] = None,
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+) -> Response:
+    """Dual-mode SSE (with Last-Event-ID replay) or JSON batch event stream.
+
+    Subscribe-before-catchup guarantees zero gaps and zero duplicates when transitioning
+    from persisted DB audit replay to live single-worker event bus delivery.
+    """
+    resume_seq = max(after_seq, _parse_last_event_id(last_event_id))
+
+    async with db_manager.session() as session:
+        inv = await SQLInvestigationRepository(session).get_by_id(investigation_id)
+        if inv is None:
+            raise ResourceNotFoundError(
+                f"Investigation '{investigation_id}' not found",
+                details={"investigation_id": str(investigation_id)},
+            )
+        if _wants_json_events(request, format):
+            items = await SQLAuditRepository(session).list_events(
+                investigation_id,
+                after_seq=resume_seq,
+            )
+            last_seq = items[-1].seq_id if items else resume_seq
+            batch = InvestigationEventsBatchResponse(
+                investigation_id=investigation_id,
+                status=inv.status,
+                last_seq=last_seq,
+                items=items,
+                count=len(items),
+            )
+            return JSONResponse(content=batch.model_dump(mode="json"))
+
+    heartbeat_sec = float(
+        getattr(request.app.state, "sse_heartbeat_sec", DEFAULT_SSE_HEARTBEAT_SEC)
+    )
+
+    async def _event_generator() -> AsyncIterator[str]:
+        last_sent_seq = resume_seq
+        async with event_bus.subscribe(investigation_id) as queue:
+            # 1. Authoritative DB catch-up AFTER subscribing to prevent any transition gap
+            async with db_manager.session() as session:
+                current_inv = await SQLInvestigationRepository(session).get_by_id(
+                    investigation_id
+                )
+                replayed = await SQLAuditRepository(session).list_events(
+                    investigation_id,
+                    after_seq=last_sent_seq,
+                )
+
+            for ev in replayed:
+                if ev.seq_id <= last_sent_seq:
+                    continue
+                last_sent_seq = ev.seq_id
+                yield _format_sse_event(ev)
+
+            if current_inv is None or current_inv.status not in _ACTIVE_STATUSES:
+                return
+
+            # 2. Live delivery with seq_id deduplication and DB gap backfill
+            while True:
+                if await request.is_disconnected():
+                    return
+                try:
+                    live_item = await asyncio.wait_for(queue.get(), timeout=heartbeat_sec)
+                except TimeoutError:
+                    async with db_manager.session() as session:
+                        refreshed = await SQLInvestigationRepository(session).get_by_id(
+                            investigation_id
+                        )
+                        missed = await SQLAuditRepository(session).list_events(
+                            investigation_id,
+                            after_seq=last_sent_seq,
+                        )
+                    for ev in missed:
+                        if ev.seq_id <= last_sent_seq:
+                            continue
+                        last_sent_seq = ev.seq_id
+                        yield _format_sse_event(ev)
+                    if refreshed is None or refreshed.status not in _ACTIVE_STATUSES:
+                        return
+                    yield ": heartbeat\n\n"
+                    continue
+
+                if live_item is None:
+                    return
+                if live_item.seq_id <= last_sent_seq:
+                    continue
+
+                if live_item.seq_id > last_sent_seq + 1:
+                    async with db_manager.session() as session:
+                        backfill = await SQLAuditRepository(session).list_events(
+                            investigation_id,
+                            after_seq=last_sent_seq,
+                        )
+                    for ev in backfill:
+                        if ev.seq_id <= last_sent_seq:
+                            continue
+                        last_sent_seq = ev.seq_id
+                        yield _format_sse_event(ev)
+                        if ev.event_type in _STREAM_STOP_EVENTS:
+                            return
+                    if live_item.seq_id <= last_sent_seq:
+                        continue
+
+                last_sent_seq = live_item.seq_id
+                yield _format_sse_event(live_item)
+                if live_item.event_type in _STREAM_STOP_EVENTS:
+                    return
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

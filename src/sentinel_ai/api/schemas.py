@@ -8,7 +8,12 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from sentinel_ai.domain.schemas.alert import CanonicalAlert, SeverityLevel, SourceSystem
+from sentinel_ai.domain.schemas.alert import (
+    CanonicalAlert,
+    RawAlertEnvelope,
+    SeverityLevel,
+    SourceSystem,
+)
 from sentinel_ai.domain.schemas.approval import (
     ApprovalDecisionType,
     ApprovalRecord,
@@ -214,5 +219,75 @@ class AuditEventListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     investigation_id: UUID
+    items: list[AuditEventRecord]
+    count: int = Field(ge=0)
+
+
+class AuthCapabilities(BaseModel):
+    """Server-derived UI capability flags for the authenticated principal role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    can_submit_alerts: bool
+    can_view_investigations: bool
+    can_approve_standard: bool
+    can_approve_critical: bool
+    can_verify_audit: bool
+    can_view_admin_status: bool
+
+
+class AuthMeResponse(BaseModel):
+    """Authenticated principal identity and effective RBAC capabilities."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    principal_id: str
+    role: str
+    capabilities: AuthCapabilities
+
+
+class InvestigationStartResponse(BaseModel):
+    """Response returned when an investigation is asynchronously started (202 Accepted)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    status: InvestigationStatus
+    correlation_id: str
+    retry_mode: Literal["initial", "fresh_reset", "checkpoint_resume"] = "initial"
+    stream_url: str
+
+
+class SampleAlertItem(BaseModel):
+    """Bundled sample alert catalog entry ready for submission."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sample_id: str
+    filename: str
+    title: str
+    source_system: SourceSystem
+    external_alert_id: str
+    source_severity: SeverityLevel
+    envelope: RawAlertEnvelope
+
+
+class SampleAlertListResponse(BaseModel):
+    """List response for bundled sample alerts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[SampleAlertItem]
+    count: int = Field(ge=0)
+
+
+class InvestigationEventsBatchResponse(BaseModel):
+    """JSON fallback response for GET /api/v1/investigations/{id}/events."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    status: InvestigationStatus
+    last_seq: int = Field(ge=0)
     items: list[AuditEventRecord]
     count: int = Field(ge=0)
