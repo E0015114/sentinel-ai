@@ -177,6 +177,25 @@ def main(argv: list[str] | None = None) -> int:
     search_parser.add_argument("--is-kev", action="store_true", default=False)
     search_parser.add_argument("--min-cvss", type=float, default=None)
 
+    eval_parser = subparsers.add_parser(
+        "rag-eval",
+        help="Run lightweight offline cybersecurity RAG evaluation (Recall@5, MRR, attribution).",
+    )
+    eval_parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=Path("tests/evals/rag_eval_dataset.jsonl"),
+        help="Path to JSONL RAG evaluation dataset.",
+    )
+    eval_parser.add_argument("--top-k", type=int, default=5)
+    eval_parser.add_argument(
+        "--auto-ingest",
+        action="store_true",
+        help="Automatically ingest offline seeds first if Qdrant collections are empty.",
+    )
+    eval_parser.add_argument("--min-recall", type=float, default=0.85)
+    eval_parser.add_argument("--min-mrr", type=float, default=0.75)
+
     args = parser.parse_args(argv)
 
     if args.command == "init-env":
@@ -224,6 +243,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "rag-search":
         return asyncio.run(_run_rag_search_command(args))
+
+    if args.command == "rag-eval":
+        return asyncio.run(_run_rag_eval_command(args))
 
     return 1
 
@@ -404,6 +426,38 @@ async def _run_rag_search_command(args: argparse.Namespace) -> int:
 
     print(json.dumps([c.model_dump(mode="json") for c in chunks], indent=2))
     return 0
+
+
+async def _run_rag_eval_command(args: argparse.Namespace) -> int:
+    from sentinel_ai.rag.evaluation import evaluate_retrieval
+    from sentinel_ai.rag.ingestion.manager import IngestionManager, IngestionOptions
+    from sentinel_ai.rag.qdrant_store import QdrantKnowledgeRetriever, QdrantKnowledgeStore
+
+    settings = load_settings()
+    configure_logging(
+        log_level=settings.sentinel_log_level,
+        log_format=settings.sentinel_log_format,
+        known_secrets=settings.iter_secret_values(),
+        stream=sys.stderr,
+    )
+
+    with QdrantKnowledgeStore(settings) as store:
+        if args.auto_ingest and store.count_points("mitre_attack") == 0:
+            IngestionManager(store, settings=settings).run(IngestionOptions())
+        retriever = QdrantKnowledgeRetriever(store, owns_store=False)
+        report = await evaluate_retrieval(
+            retriever,
+            dataset_path=args.dataset,
+            top_k=int(args.top_k),
+        )
+
+    print(json.dumps(report.model_dump(mode="json"), indent=2))
+    passed = (
+        report.recall_at_5 >= float(args.min_recall)
+        and report.mrr >= float(args.min_mrr)
+        and report.attribution_pass_rate >= 1.0
+    )
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

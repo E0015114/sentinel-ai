@@ -7,7 +7,9 @@
 - **Phase 0 (Foundation)** — Complete: typed `pydantic-settings` config, secret-safe `structlog` logging, pure domain schemas & ports, deterministic SIEM alert normalizers (`canonical`, `elastic_ecs`, `ms_sentinel`), IOC extraction/defanging, and core security guardrails.
 - **Phase 1 (Backend & Persistence)** — Complete: FastAPI application factory, async SQLAlchemy 2.0 + SQLite WAL persistence behind Phase 0 repository protocols, idempotent alert ingestion service, and environment-driven `X-API-Key` RBAC authentication.
 - **Phase 2 (MCP Integration)** — Complete: two independent STDIO FastMCP servers (`sentinel-threat-intel` with 6 `ti_*` tools and `sentinel-soc-context` with 4 strictly read-only `soc_*` tools), explicit IOC-to-provider capability mapping, private-IOC blocking, opt-in mock mode (`SENTINEL_TI_MOCK_FALLBACK=false` default), and shared SQLite asset-seeding bootstrap.
-- **Upcoming Phases** — Not yet implemented: LangGraph orchestration & AI agents (Phase 3), Qdrant hybrid RAG (Phase 4), background workers, and Streamlit SOC Workbench.
+- **Phase 3 (LangGraph Multi-Agent Orchestration)** — Complete: 5-stage `StateGraph` (`triage`, parallel `enrich_threat_intel` || `enrich_soc_context`, `threat_analysis`, `remediation`, and deterministic `verify_and_report`), provider-agnostic `LLMRouter`, token/wall-clock budgets, PII/secret redaction, prompt-injection framing, and single-retry citation verification.
+- **Phase 4 (Enterprise Cybersecurity RAG & Knowledge Retrieval)** — Complete: local persistent Qdrant hybrid search (dense embeddings + lightweight BM25-inspired TF sparse encoder with Qdrant native `Modifier.IDF` fused via RRF) across four logical collections (`mitre_attack`, `vulnerabilities`, `playbooks_rules`, `incident_knowledge`), separated incremental/versioned ingestion pipeline (MITRE ATT&CK STIX 2.1, CISA KEV, resumable NVD CVE v2.0, Sigma rules, SOC runbooks, and explicitly labeled synthetic/demo incident cases), LangGraph Stage 3/4/5 grounding with symmetric partial-degradation handling, and offline `Recall@5` / `MRR` retrieval evaluation.
+- **Upcoming Phases** — Not yet implemented: HITL approval workflows, background workers / SSE API control plane, and Streamlit SOC Workbench.
 
 ---
 
@@ -140,6 +142,38 @@ uv run sentinel mcp-demo --seed-sample-alerts
 ```
 
 *(If `uv` is not on your `PATH`, invoke `.\.venv\Scripts\sentinel.exe` directly.)*
+
+---
+
+## Phase 4: Enterprise Cybersecurity Hybrid RAG (Qdrant)
+
+SentinelAI keeps **exact IOC reputation lookups** (IPv4/IPv6, domains, URLs, MD5/SHA1/SHA256) strictly in the Phase 2 Threat Intelligence MCP server and uses **local persistent Qdrant** (`./data/qdrant`, zero Docker required) for hybrid cybersecurity knowledge retrieval:
+
+- **Logical Collections:**
+  - `mitre_attack` — MITRE ATT&CK Enterprise techniques & mitigations (offline STIX 2.1 seed or `--live` official STIX sync).
+  - `vulnerabilities` — CISA KEV catalog + NVD CVE v2.0 records (offline seeds or `--live` resumable incremental NVD sync with overlap window & atomic watermark).
+  - `playbooks_rules` — Curated SOC investigation/containment runbooks (heading-aware Markdown) and whole-file `validate_sigma_rule`-checked Sigma YAML rules.
+  - `incident_knowledge` — Curated **synthetic/demo** POC reference cases (`is_synthetic=true`, `data_origin="synthetic_demo"`), clearly labeled in metadata, prompts, and reports so they are never mistaken for genuine historical organizational incidents.
+- **Hybrid Retrieval & Providers:** Provider-agnostic dense embeddings (`fastembed` `BAAI/bge-small-en-v1.5` 384d default, plus `gemini`, `openai`, and `ollama`) paired with a lightweight BM25-inspired TF sparse encoder (`bm25_cyber`) + Qdrant native `Modifier.IDF` and `Fusion.RRF`. Provider/model/dimension consistency is validated against `ingestion_manifest.json` before both ingestion and retrieval.
+
+### Ingestion, Search, Investigation & Evaluation (PowerShell)
+
+```powershell
+# 1. Ingest all offline curated seeds into ./data/qdrant (idempotent; re-running skips unchanged chunks)
+uv run sentinel ingest --all
+
+# 2. Optional live feed sync (MITRE STIX, CISA KEV, and resumable incremental NVD v2.0)
+uv run sentinel ingest --sources mitre,kev,nvd --live
+
+# 3. Direct hybrid retrieval inspection with metadata filters and provenance
+uv run sentinel rag-search --collection vulnerabilities --query "CVE-2023-23397 Outlook NTLM" --is-kev
+
+# 4. Run lightweight offline retrieval evaluation (Recall@5, MRR, Exact-ID@3, source attribution)
+uv run sentinel rag-eval --auto-ingest
+
+# 5. Run end-to-end investigation with Qdrant hybrid RAG (pass --no-rag to disable)
+uv run sentinel investigate --alert-file knowledge/sample_alerts/ms_sentinel_brute_force.json --enable-mock-ti
+```
 
 ---
 

@@ -397,3 +397,36 @@ async def test_symmetric_partial_rag_degradation_across_threat_analysis_and_reme
             p for p in outcome.report.provenance if p.server == "sentinel-rag" and not p.ok
         ]
         assert len(failed_provs) >= 2
+
+
+async def test_phase4_rag_evaluation_recall_mrr_attribution_and_relevance(
+    tmp_path: Path,
+) -> None:
+    """Verify standard Recall@5, MRR, Exact-ID@3, attribution, and relevance offline."""
+    from sentinel_ai.rag.evaluation import DEFAULT_RAG_EVAL_DATASET_PATH, evaluate_retrieval
+
+    settings = _make_settings(tmp_path, "rag_eval")
+    dense = HashDenseProvider(dimension=128)
+    sparse = CyberTFBM25SparseProvider()
+
+    with QdrantKnowledgeStore(settings, dense_provider=dense, sparse_provider=sparse) as store:
+        IngestionManager(store, settings=settings).run(IngestionOptions())
+        retriever = QdrantKnowledgeRetriever(store, owns_store=False)
+        report = await evaluate_retrieval(
+            retriever,
+            dataset_path=DEFAULT_RAG_EVAL_DATASET_PATH,
+            top_k=5,
+        )
+
+    assert report.total_queries >= 20
+    assert report.recall_at_5 >= 0.85, f"Recall@5 too low: {report.model_dump_json(indent=2)}"
+    assert report.mrr >= 0.75, f"MRR too low: {report.model_dump_json(indent=2)}"
+    assert report.exact_id_hit_rate_at_3 >= 0.95
+    assert report.attribution_pass_rate == 1.0
+    assert report.relevance_pass_rate >= 0.90
+    assert set(report.per_collection_recall_at_5.keys()) == {
+        "mitre_attack",
+        "vulnerabilities",
+        "playbooks_rules",
+        "incident_knowledge",
+    }
