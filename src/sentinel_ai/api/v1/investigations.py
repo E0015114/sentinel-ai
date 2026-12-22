@@ -112,7 +112,7 @@ _SSE_SUMMARY_ALLOWLIST: dict[str, frozenset[str]] = {
             "remediation_approval_status",
         }
     ),
-    "approval_required": frozenset({"gate_type", "reason_for_pause"}),
+    "approval_required": frozenset({"gate_type"}),
     "analyst_decision_recorded": frozenset({"gate_type", "decision"}),
     "investigation_completed": frozenset(
         {

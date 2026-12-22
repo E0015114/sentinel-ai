@@ -16,7 +16,7 @@ from sentinel_ai.ui.api_client import (
     SentinelAPIClient,
     iter_sse_lines,
 )
-from sentinel_ai.ui.models import derive_completed_stages
+from sentinel_ai.ui.models import derive_completed_stages, summarize_event_for_feed
 
 
 def _make_progress_event(
@@ -137,6 +137,10 @@ def test_sse_client_reconnects_with_last_event_id_and_deduplicates() -> None:
 
     completed = derive_completed_stages(events)
     assert set(completed.keys()) == {"ingestion", "triage"}
+    assert (
+        summarize_event_for_feed(ev3)
+        == "Paused at verdict gate (human review required)"
+    )
 
 
 @pytest.mark.unit

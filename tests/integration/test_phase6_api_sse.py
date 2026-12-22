@@ -662,7 +662,10 @@ async def test_sse_payload_security_excludes_sensitive_audit_fields_and_scrubs_s
         )
         assert g1.status_code == 200
 
-        # Append an audit event containing a raw secret in reason_for_pause to verify scrubbing
+        # Append an audit event containing sensitive internal context & secret in reason_for_pause
+        sensitive_reason = (
+            "Host dc01.corp.local user jdoe@corp.local token AKIAIOSFODNN7EXAMPLE"
+        )
         async with app.state.db_manager.immediate_transaction() as session:
             await SQLAuditRepository(session).append_event(
                 investigation_id=UUID(inv_id),
@@ -671,7 +674,7 @@ async def test_sse_payload_security_excludes_sensitive_audit_fields_and_scrubs_s
                 actor_id="system",
                 payload={
                     "gate_type": "remediation",
-                    "reason_for_pause": "Review token AKIAIOSFODNN7EXAMPLE before draft approval",
+                    "reason_for_pause": sensitive_reason,
                     "approval_id": "ap-secret-1",
                     "checkpoint_interrupt_id": "ckpt-int-secret-1",
                     "previous_state": {"sensitive": True},
@@ -690,10 +693,13 @@ async def test_sse_payload_security_excludes_sensitive_audit_fields_and_scrubs_s
         assert sse_res.status_code == 200
         assert json_res.status_code == 200
 
-        # Neither SSE nor JSON /events may leak comments, raw secrets, state dumps, or hashes
+        # Neither SSE nor JSON /events may leak comments, reason_for_pause, state dumps, or hashes
         for body_text in (sse_res.text, json_res.text):
             assert secret_comment not in body_text
             assert "sensitive-idem-key-999" not in body_text
+            assert "reason_for_pause" not in body_text
+            assert "dc01.corp.local" not in body_text
+            assert "jdoe@corp.local" not in body_text
             assert "AKIAIOSFODNN7EXAMPLE" not in body_text
             assert "ckpt-int-secret-1" not in body_text
             assert "previous_state" not in body_text
@@ -709,9 +715,19 @@ async def test_sse_payload_security_excludes_sensitive_audit_fields_and_scrubs_s
             "decision": "approve",
             "gate_type": "verdict",
         }
-        assert "[SECRET_REDACTED]" in frames[-1]["data"]["summary"]["reason_for_pause"]
+        approval_frames = [f for f in frames if f["event"] == "approval_required"]
+        assert len(approval_frames) >= 2
+        for ap_frame in approval_frames:
+            assert set(ap_frame["data"]["summary"].keys()) == {"gate_type"}
+        assert frames[-1]["data"]["summary"] == {"gate_type": "remediation"}
 
-        # Full audit records remain accessible on the authenticated /audit endpoint
+        json_items = json_res.json()["items"]
+        json_approvals = [item for item in json_items if item["event_type"] == "approval_required"]
+        assert len(json_approvals) >= 2
+        for ap_item in json_approvals:
+            assert set(ap_item["summary"].keys()) == {"gate_type"}
+
+        # Full audit records (including comments & reason_for_pause) remain on /audit
         audit_res = await client.get(
             f"/api/v1/investigations/{inv_id}/audit",
             headers={"X-API-Key": ANALYST_KEY},
@@ -724,6 +740,7 @@ async def test_sse_payload_security_excludes_sensitive_audit_fields_and_scrubs_s
         assert decision_audits[0]["payload"]["comments"] == secret_comment
         assert "previous_state" in decision_audits[0]["payload"]
         assert "event_hash" in decision_audits[0]
+        assert audit_res.json()["items"][-1]["payload"]["reason_for_pause"] == sensitive_reason
 
 
 async def test_event_bus_overflow_triggers_sse_gap_backfill_without_duplicates(

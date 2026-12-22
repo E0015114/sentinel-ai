@@ -211,8 +211,9 @@ def summarize_event_for_feed(event: ProgressOrAuditEvent) -> str:
         return f"Stage '{stage}' completed"
     if etype == "approval_required":
         gate = payload.get("gate_type", "verdict")
-        reason = payload.get("reason_for_pause", "Human review required")
-        return f"Paused at {gate} gate: {reason}"
+        if isinstance(event, AuditEventRecord) and payload.get("reason_for_pause"):
+            return f"Paused at {gate} gate: {payload['reason_for_pause']}"
+        return f"Paused at {gate} gate (human review required)"
     if etype == "analyst_decision_recorded":
         gate = payload.get("gate_type", "verdict")
         dec = payload.get("decision", "")
