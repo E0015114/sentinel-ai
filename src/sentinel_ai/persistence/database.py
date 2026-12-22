@@ -31,7 +31,9 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
 
 
 def _configure_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
-    """Apply WAL mode, busy timeout, and foreign keys on every SQLite connection."""
+    """Apply WAL mode, busy timeout, FK checks, and explicit transaction control on SQLite."""
+    # Disable sqlite3 implicit transactions so SQLAlchemy emits BEGIN / BEGIN IMMEDIATE explicitly
+    dbapi_connection.isolation_level = None
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA journal_mode=WAL")
@@ -40,6 +42,14 @@ def _configure_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) ->
         cursor.execute("PRAGMA foreign_keys=ON")
     finally:
         cursor.close()
+
+
+def _emit_sqlite_begin(conn: Any) -> None:
+    """Emit BEGIN IMMEDIATE when requested via execution_options, otherwise BEGIN."""
+    if conn.get_execution_options().get("sqlite_immediate", False):
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        conn.exec_driver_sql("BEGIN")
 
 
 class DatabaseManager:
@@ -59,6 +69,8 @@ class DatabaseManager:
         )
         if is_sqlite:
             event.listen(self._engine.sync_engine, "connect", _configure_sqlite_pragmas)
+            event.listen(self._engine.sync_engine, "begin", _emit_sqlite_begin)
+        self._is_sqlite = is_sqlite
 
         self._session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             bind=self._engine,
@@ -95,6 +107,22 @@ class DatabaseManager:
         """Yield a managed AsyncSession."""
         async with self._session_factory() as db_session:
             yield db_session
+
+    @asynccontextmanager
+    async def immediate_transaction(self) -> AsyncIterator[AsyncSession]:
+        """Yield an AsyncSession inside a serialized BEGIN IMMEDIATE write transaction.
+
+        Commits automatically on clean exit and rolls back on exception.
+        """
+        async with self._session_factory() as db_session:
+            if self._is_sqlite:
+                await db_session.connection(execution_options={"sqlite_immediate": True})
+            try:
+                yield db_session
+                await db_session.commit()
+            except Exception:
+                await db_session.rollback()
+                raise
 
     async def dispose(self) -> None:
         """Close all pooled connections cleanly on shutdown."""

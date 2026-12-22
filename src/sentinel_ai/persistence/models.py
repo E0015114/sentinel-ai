@@ -12,8 +12,11 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Integer,
     String,
+    Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -118,4 +121,104 @@ class AssetORM(Base):
         nullable=False,
         default=_utc_now,
         onupdate=_utc_now,
+    )
+
+
+class ApprovalORM(Base):
+    """Persisted HITL approval gate record (pending -> resolving -> resolved/cancelled)."""
+
+    __tablename__ = "analyst_approvals"
+    __table_args__ = (
+        UniqueConstraint(
+            "checkpoint_interrupt_id",
+            name="uq_approvals_checkpoint_interrupt_id",
+        ),
+        Index("ix_approvals_status_created_at", "status", "created_at"),
+        Index("ix_approvals_investigation_created", "investigation_id", "created_at"),
+        Index(
+            "uq_approvals_one_active_per_investigation",
+            "investigation_id",
+            unique=True,
+            sqlite_where=text("status IN ('pending', 'resolving')"),
+            postgresql_where=text("status IN ('pending', 'resolving')"),
+        ),
+    )
+
+    approval_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    investigation_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("investigations.investigation_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    gate_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    checkpoint_interrupt_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128),
+        unique=True,
+        nullable=True,
+    )
+    request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    proposed_payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    previous_state_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+    )
+    updated_state_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    analyst_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    analyst_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    previous_verdict: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    override_verdict: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    previous_severity: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    override_severity: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    edited_remediation_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    analyst_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
+    )
+
+
+class AuditEventORM(Base):
+    """Append-only SHA-256 hash-chained audit event per investigation."""
+
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "investigation_id",
+            "seq_id",
+            name="uq_audit_events_inv_seq",
+        ),
+        Index("ix_audit_events_inv_seq", "investigation_id", "seq_id"),
+    )
+
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    investigation_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("investigations.investigation_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    seq_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    stage_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False, default="system")
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
     )
