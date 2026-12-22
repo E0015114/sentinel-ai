@@ -1,0 +1,33 @@
+title: Encoded PowerShell Download Cradle Execution
+id: sigma-ps-encoded-download-001
+status: stable
+description: Detects PowerShell or pwsh execution using encoded command flags, hidden window style, or remote download cradle primitives such as Invoke-WebRequest and DownloadString.
+author: SentinelAI Curated SOC Library
+date: 2026-01-15
+modified: 2026-12-20
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+  selection_flags:
+    CommandLine|contains:
+      - ' -enc '
+      - ' -EncodedCommand '
+      - ' -w hidden'
+      - 'Invoke-WebRequest'
+      - 'DownloadString('
+  condition: selection_img and selection_flags
+falsepositives:
+  - Signed enterprise deployment scripts run by authorized CI/CD service accounts
+level: high
+tags:
+  - attack.execution
+  - attack.t1059.001
+  - attack.defense-evasion
+  - attack.t1027
+  - attack.command-and-control
+  - attack.t1105

@@ -1,0 +1,27 @@
+title: Windows Failed Logon Brute Force Spike (Event 4625)
+id: sigma-win-bruteforce-4625-007
+status: stable
+description: Detects high-frequency Windows Security Event ID 4625 logon failures targeting privileged or domain accounts from untrusted network sources.
+author: SentinelAI Curated SOC Library
+date: 2026-01-15
+modified: 2026-12-20
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4625
+    LogonType:
+      - 3
+      - 10
+  filter_local:
+    IpAddress:
+      - '127.0.0.1'
+      - '::1'
+  condition: selection and not filter_local
+falsepositives:
+  - Misconfigured service accounts with expired passwords
+level: medium
+tags:
+  - attack.credential-access
+  - attack.t1110

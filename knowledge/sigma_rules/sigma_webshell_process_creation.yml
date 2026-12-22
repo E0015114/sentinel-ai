@@ -1,0 +1,31 @@
+title: Web Server Spawning Interactive Command Shell
+id: sigma-webshell-spawn-006
+status: stable
+description: Detects internet-facing web server processes (IIS w3wp.exe, Apache httpd, nginx, Java) spawning interactive shells indicative of web shell or public-facing CVE exploitation.
+author: SentinelAI Curated SOC Library
+date: 2026-01-15
+modified: 2026-12-20
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_parent:
+    ParentImage|endswith:
+      - '\w3wp.exe'
+      - '\httpd.exe'
+      - '\nginx.exe'
+      - '\java.exe'
+  selection_child:
+    Image|endswith:
+      - '\cmd.exe'
+      - '\powershell.exe'
+      - '\whoami.exe'
+  condition: selection_parent and selection_child
+falsepositives:
+  - Authorized application deployment hooks
+level: critical
+tags:
+  - attack.initial-access
+  - attack.t1190
+  - attack.persistence
+  - attack.t1505.003

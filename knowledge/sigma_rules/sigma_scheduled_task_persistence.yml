@@ -1,0 +1,28 @@
+title: Suspicious Scheduled Task Creation for Persistence
+id: sigma-scheduled-task-persist-005
+status: stable
+description: Detects creation of a Windows Scheduled Task via schtasks.exe invoking PowerShell, cmd.exe, or binaries located in user-writable AppData or Temp directories.
+author: SentinelAI Curated SOC Library
+date: 2026-01-15
+modified: 2026-12-20
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_schtasks:
+    Image|endswith: '\schtasks.exe'
+    CommandLine|contains: '/create'
+  selection_payload:
+    CommandLine|contains:
+      - 'powershell'
+      - 'cmd.exe'
+      - '\AppData\'
+      - '\Temp\'
+  condition: selection_schtasks and selection_payload
+falsepositives:
+  - Legitimate software updaters registering maintenance tasks
+level: high
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1053.005

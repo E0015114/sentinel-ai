@@ -1,0 +1,28 @@
+title: Outlook Outbound SMB Connection Indicating CVE-2023-23397
+id: sigma-outlook-cve-2023-23397-008
+status: stable
+description: Detects Microsoft Outlook (outlook.exe) initiating outbound TCP port 445 SMB connections to external IP addresses indicative of CVE-2023-23397 Net-NTLMv2 hash theft.
+author: SentinelAI Curated SOC Library
+date: 2026-01-15
+modified: 2026-12-20
+logsource:
+  category: network_connection
+  product: windows
+detection:
+  selection:
+    Image|endswith: '\outlook.exe'
+    DestinationPort: 445
+    Initiated: 'true'
+  filter_private:
+    DestinationIp|cidr:
+      - '10.0.0.0/8'
+      - '172.16.0.0/12'
+      - '192.168.0.0/16'
+  condition: selection and not filter_private
+falsepositives:
+  - None expected for external TCP 445 SMB from Outlook
+level: critical
+tags:
+  - attack.credential-access
+  - attack.t1187
+  - cve.2023-23397

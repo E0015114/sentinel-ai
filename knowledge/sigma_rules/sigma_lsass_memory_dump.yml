@@ -1,0 +1,30 @@
+title: LSASS Process Memory Credential Dumping Access
+id: sigma-lsass-memory-dump-003
+status: stable
+description: Detects suspicious process access to lsass.exe or command-line invocation of comsvcs.dll MiniDump, ProcDump, or Mimikatz to harvest credentials from LSASS memory.
+author: SentinelAI Curated SOC Library
+date: 2026-01-15
+modified: 2026-12-20
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_comsvcs:
+    CommandLine|contains|all:
+      - 'comsvcs.dll'
+      - 'MiniDump'
+  selection_procdump:
+    CommandLine|contains|all:
+      - 'procdump'
+      - 'lsass'
+  selection_mimi:
+    CommandLine|contains:
+      - 'sekurlsa::logonpasswords'
+      - 'lsadump::lsa'
+  condition: selection_comsvcs or selection_procdump or selection_mimi
+falsepositives:
+  - Rare crash-dump diagnostics performed by Microsoft Support
+level: critical
+tags:
+  - attack.credential-access
+  - attack.t1003.001

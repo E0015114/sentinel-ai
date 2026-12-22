@@ -1,4 +1,4 @@
-"""SentinelAI CLI entrypoint (Phase 0 init-env, Phase 2 MCP STDIO, Phase 3 LangGraph)."""
+"""SentinelAI CLI entrypoint (Phase 0 init-env, Phase 2 MCP, Phase 3 LangGraph, Phase 4 RAG)."""
 
 from __future__ import annotations
 
@@ -105,6 +105,73 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional file path to save the rendered investigation report.",
     )
 
+    ingest_parser = subparsers.add_parser(
+        "ingest",
+        help="Ingest cybersecurity knowledge sources into local persistent Qdrant RAG collections.",
+    )
+    ingest_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Ingest all sources (mitre, kev, nvd, sigma, runbooks, incidents).",
+    )
+    ingest_parser.add_argument(
+        "--sources",
+        type=str,
+        default=None,
+        help="Comma-separated source list: mitre,kev,nvd,sigma,runbooks,incidents.",
+    )
+    ingest_parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Fetch live MITRE STIX / CISA KEV / incremental NVD v2.0 feeds over HTTPS.",
+    )
+    ingest_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-embed and upsert chunks even when content_hash and version are unchanged.",
+    )
+    ingest_parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="Drop and recreate target Qdrant collections (required after changing embedders).",
+    )
+    ingest_parser.add_argument("--stix-file", type=Path, default=None)
+    ingest_parser.add_argument("--kev-file", type=Path, default=None)
+    ingest_parser.add_argument("--nvd-file", type=Path, default=None)
+    ingest_parser.add_argument("--sigma-dir", type=Path, default=None)
+    ingest_parser.add_argument("--runbooks-dir", type=Path, default=None)
+    ingest_parser.add_argument("--incidents-dir", type=Path, default=None)
+    ingest_parser.add_argument("--nvd-days", type=int, default=7)
+    ingest_parser.add_argument("--nvd-overlap-minutes", type=int, default=None)
+    ingest_parser.add_argument("--nvd-max-results", type=int, default=None)
+    ingest_parser.add_argument(
+        "--cve-ids",
+        type=str,
+        default=None,
+        help="Optional comma-separated CVE IDs for targeted live NVD fetch.",
+    )
+
+    search_parser = subparsers.add_parser(
+        "rag-search",
+        help="Run a read-only hybrid search against a Qdrant cybersecurity knowledge collection.",
+    )
+    search_parser.add_argument(
+        "--collection",
+        choices=("mitre_attack", "vulnerabilities", "playbooks_rules", "incident_knowledge"),
+        required=True,
+    )
+    search_parser.add_argument("--query", type=str, required=True)
+    search_parser.add_argument("--top-k", type=int, default=5)
+    search_parser.add_argument("--source", type=str, default=None)
+    search_parser.add_argument("--document-type", type=str, default=None)
+    search_parser.add_argument("--external-id", action="append", default=[])
+    search_parser.add_argument("--tactic", action="append", default=[])
+    search_parser.add_argument("--platform", action="append", default=[])
+    search_parser.add_argument("--mitre", action="append", default=[])
+    search_parser.add_argument("--category", type=str, default=None)
+    search_parser.add_argument("--is-kev", action="store_true", default=False)
+    search_parser.add_argument("--min-cvss", type=float, default=None)
+
     args = parser.parse_args(argv)
 
     if args.command == "init-env":
@@ -146,6 +213,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "investigate":
         return asyncio.run(_run_investigate_command(args))
+
+    if args.command == "ingest":
+        return _run_ingest_command(args)
+
+    if args.command == "rag-search":
+        return asyncio.run(_run_rag_search_command(args))
 
     return 1
 
@@ -202,6 +275,121 @@ async def _run_investigate_command(args: argparse.Namespace) -> int:
         print(f"Saved investigation report to {args.save_report}", file=sys.stderr)
 
     print(output_text)
+    return 0
+
+
+def _run_ingest_command(args: argparse.Namespace) -> int:
+    from typing import cast
+
+    from sentinel_ai.rag.ingestion.manager import (
+        ALL_INGESTION_SOURCES,
+        IngestionManager,
+        IngestionOptions,
+        IngestionSourceName,
+    )
+    from sentinel_ai.rag.qdrant_store import QdrantKnowledgeStore
+
+    settings = load_settings()
+    configure_logging(
+        log_level=settings.sentinel_log_level,
+        log_format=settings.sentinel_log_format,
+        known_secrets=settings.iter_secret_values(),
+        stream=sys.stderr,
+    )
+
+    if args.sources:
+        requested = tuple(
+            part.strip().lower() for part in str(args.sources).split(",") if part.strip()
+        )
+        invalid = [s for s in requested if s not in ALL_INGESTION_SOURCES]
+        if invalid:
+            print(
+                f"Invalid ingestion source(s): {', '.join(invalid)}. "
+                f"Allowed: {', '.join(ALL_INGESTION_SOURCES)}",
+                file=sys.stderr,
+            )
+            return 2
+        sources = cast(tuple[IngestionSourceName, ...], requested)
+    else:
+        sources = ALL_INGESTION_SOURCES
+
+    cve_ids = (
+        tuple(c.strip().upper() for c in str(args.cve_ids).split(",") if c.strip())
+        if args.cve_ids
+        else ()
+    )
+
+    options = IngestionOptions(
+        sources=sources,
+        live=bool(args.live),
+        force=bool(args.force),
+        recreate=bool(args.recreate),
+        stix_file=args.stix_file,
+        kev_file=args.kev_file,
+        nvd_file=args.nvd_file,
+        sigma_dir=args.sigma_dir,
+        runbooks_dir=args.runbooks_dir,
+        incidents_dir=args.incidents_dir,
+        nvd_days=int(args.nvd_days),
+        nvd_overlap_minutes=args.nvd_overlap_minutes,
+        nvd_max_results=args.nvd_max_results,
+        cve_ids=cve_ids,
+    )
+
+    with QdrantKnowledgeStore(settings) as store:
+        manager = IngestionManager(store, settings=settings)
+        summary = manager.run(options)
+
+    print(json.dumps(summary.model_dump(mode="json"), indent=2))
+    return 0
+
+
+async def _run_rag_search_command(args: argparse.Namespace) -> int:
+    from sentinel_ai.domain.ports.retriever import MetadataFilter
+    from sentinel_ai.rag.qdrant_store import create_knowledge_retriever
+
+    settings = load_settings()
+    configure_logging(
+        log_level=settings.sentinel_log_level,
+        log_format=settings.sentinel_log_format,
+        known_secrets=settings.iter_secret_values(),
+        stream=sys.stderr,
+    )
+
+    flt = MetadataFilter(
+        source=args.source,
+        document_type=args.document_type,
+        external_ids=list(args.external_id or []),
+        tactics=list(args.tactic or []),
+        platforms=list(args.platform or []),
+        mitre_techniques=list(args.mitre or []),
+        category=args.category,
+        is_kev=True if args.is_kev else None,
+        min_cvss=args.min_cvss,
+    )
+    has_filters = any(
+        (
+            flt.source,
+            flt.document_type,
+            flt.external_ids,
+            flt.tactics,
+            flt.platforms,
+            flt.mitre_techniques,
+            flt.category,
+            flt.is_kev is not None,
+            flt.min_cvss is not None,
+        )
+    )
+
+    with create_knowledge_retriever(settings) as retriever:
+        chunks = await retriever.hybrid_search(
+            collection=args.collection,
+            query_text=args.query,
+            filters=flt if has_filters else None,
+            top_k=int(args.top_k),
+        )
+
+    print(json.dumps([c.model_dump(mode="json") for c in chunks], indent=2))
     return 0
 
 
