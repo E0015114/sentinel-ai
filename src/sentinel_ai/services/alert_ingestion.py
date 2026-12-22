@@ -9,20 +9,17 @@ from sqlalchemy.exc import IntegrityError
 
 from sentinel_ai.config.logging import get_logger
 from sentinel_ai.config.settings import Settings
-from sentinel_ai.domain.exceptions import SentinelError
-from sentinel_ai.domain.ports.repositories import AlertRepository, InvestigationRepository
+from sentinel_ai.domain.exceptions import IdempotencyConflictError as IdempotencyConflictError
+from sentinel_ai.domain.ports.repositories import (
+    AlertRepository,
+    AuditRepository,
+    InvestigationRepository,
+)
 from sentinel_ai.domain.schemas.alert import CanonicalAlert, RawAlertEnvelope
 from sentinel_ai.domain.schemas.investigation import InvestigationRecord
 from sentinel_ai.orchestration.normalizers import NormalizerRegistry
 
 logger = get_logger(__name__)
-
-
-class IdempotencyConflictError(SentinelError):
-    """Raised when an Idempotency-Key is reused for a different alert."""
-
-    error_code = "ERR_IDEMPOTENCY_CONFLICT"
-    http_status = 409
 
 
 class TransactionBoundary(Protocol):
@@ -61,12 +58,14 @@ class AlertIngestionService:
         normalizer_registry: NormalizerRegistry,
         settings: Settings,
         transaction: TransactionBoundary,
+        audit_repo: AuditRepository | None = None,
     ) -> None:
         self._alert_repo = alert_repo
         self._investigation_repo = investigation_repo
         self._normalizer_registry = normalizer_registry
         self._settings = settings
         self._transaction = transaction
+        self._audit_repo = audit_repo
 
     async def submit_alert(
         self,
@@ -116,6 +115,20 @@ class AlertIngestionService:
                 idempotency_key=cleaned_key,
             )
             persisted_investigation = await self._investigation_repo.create(investigation)
+            if self._audit_repo is not None:
+                await self._audit_repo.append_event(
+                    investigation_id=persisted_investigation.investigation_id,
+                    event_type="investigation_queued",
+                    stage_name="ingestion",
+                    actor_id=actor_id,
+                    payload={
+                        "alert_id": str(persisted_alert.alert_id),
+                        "source_system": persisted_alert.source_system,
+                        "external_alert_id": persisted_alert.external_alert_id,
+                        "source_severity": persisted_alert.source_severity,
+                        "status": persisted_investigation.status,
+                    },
+                )
             await self._transaction.commit()
         except IntegrityError:
             await self._transaction.rollback()
