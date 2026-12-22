@@ -47,11 +47,23 @@ def route_after_verification(state: InvestigationState) -> str:
         return END
 
     diff = verification.diff
+    analysis = state.get("threat_analysis")
+    analysis_chunk_ids: set[str] = set()
+    if analysis is not None:
+        analysis_chunk_ids.update(
+            m.rag_chunk_id for m in analysis.mitre_mappings if m.rag_chunk_id
+        )
+        analysis_chunk_ids.update(
+            c.rag_chunk_id for c in analysis.cve_correlations if c.rag_chunk_id
+        )
+    analysis_bad_chunk = any(cid in analysis_chunk_ids for cid in diff.ungrounded_chunk_ids)
+
     analysis_failed = bool(
         diff.ungrounded_ioc_ids
         or diff.ungrounded_evidence_refs
         or diff.ungrounded_mitre_ids
         or diff.ungrounded_cve_ids
+        or analysis_bad_chunk
         or "threat_analysis" in diff.leaked_secret_fields
     )
     if analysis_failed:

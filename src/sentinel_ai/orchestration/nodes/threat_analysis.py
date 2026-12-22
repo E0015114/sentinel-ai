@@ -15,6 +15,10 @@ from sentinel_ai.domain.schemas.investigation import (
 )
 from sentinel_ai.orchestration.prompts import build_threat_analysis_prompts
 from sentinel_ai.orchestration.state import InvestigationRuntime, InvestigationState
+from sentinel_ai.rag.query_builder import (
+    build_threat_analysis_retrieval_tasks,
+    retrieve_collections_safely,
+)
 
 logger = get_logger(__name__)
 
@@ -98,6 +102,32 @@ def make_threat_analysis_node(
             evidence_count=len(state.get("evidence_items", [])),
         )
 
+        warnings: list[str] = []
+        rag_chunks = list(state.get("rag_evidence", []))
+        rag_degraded = bool(state.get("rag_degraded", False))
+        rag_failed_collections = list(state.get("rag_failed_collections", []))
+        rag_provenance = []
+
+        if runtime.knowledge_retriever is not None and not is_repair:
+            tasks = build_threat_analysis_retrieval_tasks(
+                state["canonical_alert"],
+                state.get("triage_result"),
+                top_k=runtime.settings.sentinel_rag_top_k,
+            )
+            batch = await retrieve_collections_safely(
+                runtime.knowledge_retriever,
+                tasks,
+                stage="threat_analysis",
+            )
+            rag_chunks = list(batch.chunks)
+            rag_provenance = list(batch.provenance_records)
+            if batch.degraded:
+                rag_degraded = True
+            for col in batch.failed_collections:
+                if col not in rag_failed_collections:
+                    rag_failed_collections.append(col)
+            warnings.extend(batch.warnings)
+
         sys_prompt, usr_prompt = build_threat_analysis_prompts(
             alert=state["canonical_alert"],
             triage_result=state.get("triage_result"),
@@ -112,10 +142,12 @@ def make_threat_analysis_node(
             mitre_catalog=runtime.mitre_catalog,
             redactor=runtime.redactor,
             redaction_map=runtime.redaction_map,
+            rag_chunks=rag_chunks,
+            rag_degraded=rag_degraded,
+            rag_failed_collections=rag_failed_collections,
             repair_diff=repair_diff,
         )
 
-        warnings: list[str] = []
         budget_delta = None
         try:
             call_res = await runtime.llm_runner.invoke_structured(
@@ -149,6 +181,10 @@ def make_threat_analysis_node(
 
         update: InvestigationState = {
             "threat_analysis": analysis,
+            "rag_evidence": rag_chunks,
+            "rag_degraded": rag_degraded,
+            "rag_failed_collections": rag_failed_collections,
+            "provenance_records": rag_provenance,
             "warnings": warnings,
         }
         if budget_delta is not None:

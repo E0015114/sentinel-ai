@@ -21,6 +21,7 @@ from sentinel_ai.domain.exceptions import (
     ResourceNotFoundError,
     SentinelError,
 )
+from sentinel_ai.domain.ports.retriever import KnowledgeRetriever
 from sentinel_ai.domain.schemas.alert import CanonicalAlert, RawAlertEnvelope
 from sentinel_ai.domain.schemas.investigation import (
     BudgetUsage,
@@ -69,6 +70,7 @@ class InvestigationRunnerService:
         mcp_transport: MCPTransportMode = "stdio",
         http_transport: httpx.AsyncBaseTransport | None = None,
         mitre_catalog: MitreCatalog | None = None,
+        knowledge_retriever: KnowledgeRetriever | None = None,
         assets_seed_path: Path | None = DEFAULT_ASSETS_SEED_PATH,
         allowlists_path: Path = DEFAULT_ALLOWLISTS_SEED_PATH,
     ) -> None:
@@ -87,6 +89,7 @@ class InvestigationRunnerService:
         self._mitre_catalog = (
             mitre_catalog if mitre_catalog is not None else get_default_mitre_catalog()
         )
+        self._knowledge_retriever = knowledge_retriever
         self._assets_seed_path = assets_seed_path
         self._allowlists_path = allowlists_path
 
@@ -242,6 +245,7 @@ class InvestigationRunnerService:
                         max_wall_clock_sec=self._settings.sentinel_investigation_timeout_sec,
                     ),
                     mitre_catalog=self._mitre_catalog,
+                    knowledge_retriever=self._knowledge_retriever,
                     allowlists_path=self._allowlists_path,
                     restore_internal_entities=restore_internal_entities,
                 )
@@ -265,6 +269,9 @@ class InvestigationRunnerService:
                     "soc_degraded": False,
                     "evidence_items": [],
                     "provenance_records": [],
+                    "rag_evidence": [],
+                    "rag_degraded": False,
+                    "rag_failed_collections": [],
                     "threat_analysis": None,
                     "remediation_plan": None,
                     "sigma_validation_errors": {},

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
 from sentinel_ai.config.settings import Settings
+from sentinel_ai.domain.ports.retriever import KnowledgeRetriever
 from sentinel_ai.domain.schemas.alert import CanonicalAlert
 from sentinel_ai.domain.schemas.investigation import (
     AllowlistConflict,
@@ -17,6 +18,7 @@ from sentinel_ai.domain.schemas.investigation import (
     InvestigationPlan,
     InvestigationStatus,
     RemediationPlanOutput,
+    RetrievedChunk,
     ThreatAnalysisOutput,
     TriageOutput,
     VerificationOutput,
@@ -109,6 +111,24 @@ def _accumulate_budget_delta(left: BudgetUsage, right: BudgetUsage) -> BudgetUsa
     )
 
 
+def _merge_retrieved_chunks(
+    left: list[RetrievedChunk],
+    right: list[RetrievedChunk],
+) -> list[RetrievedChunk]:
+    """Deduplicate retrieved RAG chunks by chunk_id, keeping highest RRF score deterministically."""
+    merged: dict[str, RetrievedChunk] = {c.chunk_id: c for c in left}
+    for chunk in right:
+        prev = merged.get(chunk.chunk_id)
+        if prev is None or chunk.score > prev.score:
+            merged[chunk.chunk_id] = chunk
+    return sorted(merged.values(), key=lambda c: (c.collection, -c.score, c.chunk_id))
+
+
+def _or_bool(left: bool, right: bool) -> bool:
+    """Monotonic boolean OR reducer so degradation flags are never cleared by later nodes."""
+    return bool(left or right)
+
+
 class InvestigationState(TypedDict, total=False):
     """Strongly typed LangGraph shared state for Phase 3 SOC investigation orchestration.
 
@@ -145,6 +165,11 @@ class InvestigationState(TypedDict, total=False):
     evidence_items: Annotated[list[EvidenceItem], _merge_evidence_items]
     provenance_records: Annotated[list[EvidenceProvenance], _merge_provenance_records]
 
+    # Phase 4 Hybrid RAG retrieved knowledge & symmetric degradation tracking
+    rag_evidence: Annotated[list[RetrievedChunk], _merge_retrieved_chunks]
+    rag_degraded: Annotated[bool, _or_bool]
+    rag_failed_collections: Annotated[list[str], _append_unique_str]
+
     # Stage 3 & 4: Reasoning outputs
     threat_analysis: ThreatAnalysisOutput | None
     remediation_plan: RemediationPlanOutput | None
@@ -178,5 +203,6 @@ class InvestigationRuntime:
     budget_tracker: BudgetTracker
     redaction_map: RedactionMap = field(default_factory=RedactionMap)
     mitre_catalog: MitreCatalog = field(default_factory=get_default_mitre_catalog)
+    knowledge_retriever: KnowledgeRetriever | None = None
     allowlists_path: Path = DEFAULT_ALLOWLISTS_SEED_PATH
     restore_internal_entities: bool = False

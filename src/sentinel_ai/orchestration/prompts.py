@@ -9,6 +9,7 @@ from sentinel_ai.domain.schemas.alert import CanonicalAlert
 from sentinel_ai.domain.schemas.investigation import (
     AllowlistConflict,
     EvidenceItem,
+    RetrievedChunk,
     ThreatAnalysisOutput,
     TriageOutput,
     VerificationDiff,
@@ -90,6 +91,45 @@ def build_triage_prompts(
     return system_prompt, user_prompt
 
 
+def _serialize_rag_chunks_for_prompt(
+    chunks: list[RetrievedChunk],
+    *,
+    max_content_chars: int = 1200,
+) -> list[dict[str, Any]]:
+    """Format retrieved knowledge chunks cleanly with provenance and synthetic/demo flags."""
+    formatted: list[dict[str, Any]] = []
+    for chunk in chunks:
+        entry: dict[str, Any] = {
+            "chunk_id": chunk.chunk_id,
+            "collection": chunk.collection,
+            "external_id": chunk.external_id,
+            "source": chunk.source,
+            "document_version": chunk.document_version,
+            "score": round(chunk.score, 6),
+            "title": chunk.title,
+            "is_synthetic_demo": chunk.is_synthetic,
+            "content": chunk.content[:max_content_chars],
+        }
+        if chunk.metadata.get("tactics"):
+            entry["tactics"] = chunk.metadata["tactics"]
+        if chunk.metadata.get("platforms"):
+            entry["platforms"] = chunk.metadata["platforms"]
+        if chunk.metadata.get("mitre_techniques"):
+            entry["mitre_techniques"] = chunk.metadata["mitre_techniques"]
+        if chunk.metadata.get("is_kev") is not None:
+            entry["is_kev"] = chunk.metadata["is_kev"]
+        if chunk.metadata.get("cvss_score") is not None:
+            entry["cvss_score"] = chunk.metadata["cvss_score"]
+        if chunk.metadata.get("document_type"):
+            entry["document_type"] = chunk.metadata["document_type"]
+        if chunk.is_synthetic:
+            entry["synthetic_notice"] = (
+                "SYNTHETIC DEMO REFERENCE ONLY — NOT a genuine historical organizational incident."
+            )
+        formatted.append(entry)
+    return formatted
+
+
 def build_threat_analysis_prompts(
     *,
     alert: CanonicalAlert,
@@ -105,6 +145,9 @@ def build_threat_analysis_prompts(
     mitre_catalog: MitreCatalog,
     redactor: Redactor,
     redaction_map: RedactionMap,
+    rag_chunks: list[RetrievedChunk] | None = None,
+    rag_degraded: bool = False,
+    rag_failed_collections: list[str] | None = None,
     repair_diff: VerificationDiff | None = None,
 ) -> tuple[str, str]:
     """Build system and user prompts for Stage 3 Reasoning-LLM Threat Analysis."""
@@ -146,27 +189,81 @@ def build_threat_analysis_prompts(
         redaction_map=redaction_map,
     ).redacted
 
+    active_rag = list(rag_chunks or [])
+    has_mitre_rag = any(c.collection == "mitre_attack" for c in active_rag)
+    has_vuln_rag = any(c.collection == "vulnerabilities" for c in active_rag)
+    has_synthetic_inc = any(
+        c.collection == "incident_knowledge" and c.is_synthetic for c in active_rag
+    )
+
+    framed_rag = (
+        wrap_untrusted_data(
+            redactor.redact_structure(
+                _serialize_rag_chunks_for_prompt(active_rag),
+                redaction_map=redaction_map,
+            ).redacted,
+            label="untrusted_rag_knowledge",
+        )
+        if active_rag
+        else None
+    )
+
+    mitre_rule = (
+        "4. MITRE ATT&CK MAPPINGS: Prefer techniques grounded in the retrieved `mitre_attack` "
+        "RAG chunks below (setting `rag_chunk_id` to the exact retrieved `chunk_id`, exact "
+        "`technique_id`, exact canonical `technique_name`, and one of its listed `tactics`). "
+        "You may also use techniques from the curated fallback reference catalogue below (with "
+        "`rag_chunk_id=null`) when needed. Every mapping MUST include at least one valid "
+        "`evidence_refs` ID. NEVER invent technique IDs or `rag_chunk_id` values.\n"
+        if has_mitre_rag
+        else (
+            "4. MITRE ATT&CK MAPPINGS: ONLY map techniques present in the curated reference "
+            "catalogue below, using the EXACT `technique_id`, EXACT canonical `technique_name`, "
+            "and one of its listed `tactics`. Set `rag_chunk_id=null`. Every mapping MUST include "
+            "at least one valid `evidence_refs` ID. If no catalogued technique is supported by "
+            "evidence, return an empty `mitre_mappings` list. NEVER invent techniques or IDs.\n"
+        )
+    )
+    cve_rule = (
+        "5. CVE & KEV CORRELATIONS: ONLY populate `cve_correlations` using CVE records explicitly "
+        "present in retrieved `vulnerabilities` RAG chunks below, matching exact `cve_id`, "
+        "`is_kev`, `cvss_score`, and exact `rag_chunk_id`. NEVER invent CVE correlations or "
+        "unretrieved CVE IDs.\n"
+        if has_vuln_rag
+        else (
+            "5. CVE CORRELATION UNAVAILABLE: No `vulnerabilities` RAG records were retrieved for "
+            "this alert. ALWAYS return `cve_correlations: []`. If CVEs appear in the alert, "
+            "mention them only as unenriched alert metadata in `limitations` / "
+            "`unresolved_questions`.\n"
+        )
+    )
+    synthetic_rule = (
+        "7. SYNTHETIC DEMO INCIDENT KNOWLEDGE: Retrieved `incident_knowledge` chunks marked "
+        "`is_synthetic_demo=true` are synthetic POC demonstration reference patterns ONLY. "
+        "NEVER present them as genuine historical organizational incidents or direct observed "
+        "evidence of this alert.\n"
+        if has_synthetic_inc
+        else ""
+    )
+
+    rag_directive = f"{framed_rag.system_directive}\n" if framed_rag is not None else ""
     system_prompt = (
         "You are SentinelAI's Tier 2 SOC Threat & MITRE ATT&CK Analyst.\n"
         f"{framed_alert.system_directive}\n"
         f"{framed_ti.system_directive}\n"
+        f"{rag_directive}"
         "STRICT ANALYTICAL & EVIDENCE RULES:\n"
         "1. Distinguish DIRECT OBSERVATIONS (`observed_evidence`) from ANALYTICAL INFERENCES "
         "(`inferred_conclusions`). Never present an inference as an observed fact.\n"
         "2. Every `evidence_refs` / `supporting_evidence_refs` entry MUST be an exact "
         "`evidence_id` from the Evidence Catalog (or exact `ioc_id` from `cited_ioc_ids`).\n"
         "3. Every `cited_ioc_ids` entry MUST appear verbatim in the collected IOC enrichments.\n"
-        "4. MITRE ATT&CK MAPPINGS: ONLY map techniques present in the curated reference catalogue "
-        "below, using the EXACT `technique_id`, EXACT canonical `technique_name`, and one of "
-        "its listed `tactics`. Set `rag_chunk_id=null`. Every mapping MUST include at least "
-        "one valid `evidence_refs` ID. If no catalogued technique is supported by evidence, "
-        "return an empty `mitre_mappings` list. NEVER invent techniques or IDs.\n"
-        "5. CVE CORRELATION DEFERRED: Phase 3 has no CVE/KEV lookup source. ALWAYS return "
-        "`cve_correlations: []`. If CVEs appear in the alert, mention them only as unenriched "
-        "alert metadata in `limitations` / `unresolved_questions`.\n"
+        f"{mitre_rule}"
+        f"{cve_rule}"
         "6. NEVER interpret missing, failed, unconfigured, or mock threat intelligence as "
-        "benign. Reflect any missing/degraded intel in `limitations`, `unresolved_questions`, "
-        "and calibrate `confidence` accordingly.\n\n"
+        "benign. Reflect any missing/degraded intel or RAG collections in `limitations`, "
+        "`unresolved_questions`, and calibrate `confidence` accordingly.\n"
+        f"{synthetic_rule}\n"
         f"{mitre_catalog.format_prompt_reference()}"
     )
 
@@ -174,8 +271,8 @@ def build_threat_analysis_prompts(
     if repair_diff is not None:
         repair_section = (
             "\n\nREPAIR PASS REQUIRED — PREVIOUS OUTPUT FAILED DETERMINISTIC VERIFICATION:\n"
-            "Fix ALL issues below strictly using the collected Evidence Catalog and curated "
-            "MITRE catalogue. Do not invent any IDs:\n"
+            "Fix ALL issues below strictly using the collected Evidence Catalog, retrieved RAG "
+            "chunks, and curated MITRE catalogue. Do not invent any IDs or chunk IDs:\n"
             f"{json.dumps(repair_diff.model_dump(mode='json'), indent=2)}\n"
         )
 
@@ -183,16 +280,25 @@ def build_threat_analysis_prompts(
         triage_result.model_dump(mode="json") if triage_result else None,
         indent=2,
     )
+    rag_section = (
+        f"\n\nRetrieved Cybersecurity Knowledge (cite exact chunk_id values):\n"
+        f"{framed_rag.framed_content}"
+        if framed_rag is not None
+        else ""
+    )
+    failed_cols = list(rag_failed_collections or [])
     user_prompt = (
-        "Analyze the collected alert, threat intelligence, and SOC context to produce a "
-        "strict ThreatAnalysisOutput.\n\n"
-        f"Enrichment Status: ti_degraded={ti_degraded}, soc_degraded={soc_degraded}\n"
+        "Analyze the collected alert, threat intelligence, SOC context, and retrieved knowledge "
+        "to produce a strict ThreatAnalysisOutput.\n\n"
+        f"Enrichment Status: ti_degraded={ti_degraded}, soc_degraded={soc_degraded}, "
+        f"rag_degraded={rag_degraded}, rag_failed_collections={failed_cols}\n"
         f"Triage Summary:\n{triage_json}\n\n"
         f"SOC Context:\n{json.dumps(redacted_soc, indent=2)}\n\n"
         f"Collected Evidence Catalog (cite exact evidence_id values):\n"
         f"{json.dumps(redacted_evidence, indent=2)}\n\n"
         f"Normalized Alert Data:\n{framed_alert.framed_content}\n\n"
         f"Threat Intelligence Enrichment:\n{framed_ti.framed_content}"
+        f"{rag_section}"
         f"{repair_section}"
     )
     return system_prompt, user_prompt
@@ -205,6 +311,9 @@ def build_remediation_prompts(
     soc_context: SocContextResult | None,
     redactor: Redactor,
     redaction_map: RedactionMap,
+    rag_chunks: list[RetrievedChunk] | None = None,
+    rag_degraded: bool = False,
+    rag_failed_collections: list[str] | None = None,
     repair_diff: VerificationDiff | None = None,
     sigma_validation_errors: dict[str, list[str]] | None = None,
 ) -> tuple[str, str]:
@@ -224,9 +333,35 @@ def build_remediation_prompts(
         redaction_map=redaction_map,
     ).redacted
 
+    active_rag = list(rag_chunks or [])
+    framed_rag = (
+        wrap_untrusted_data(
+            redactor.redact_structure(
+                _serialize_rag_chunks_for_prompt(active_rag, max_content_chars=1600),
+                redaction_map=redaction_map,
+            ).redacted,
+            label="untrusted_rag_knowledge",
+        )
+        if active_rag
+        else None
+    )
+    rag_directive = f"{framed_rag.system_directive}\n" if framed_rag is not None else ""
+
+    rag_guidance = (
+        "6. RETRIEVED RUNBOOKS & SIGMA TEMPLATES: When adapting containment/eradication steps "
+        "from retrieved `playbooks_rules` (or `incident_knowledge`) chunks, set `source_chunk_id` "
+        "to the exact retrieved `chunk_id` (NEVER invent chunk IDs). Adapt retrieved Sigma YAML "
+        "templates to the confirmed telemetry while obeying every Sigma safety requirement above. "
+        "If an `incident_knowledge` chunk is marked `is_synthetic_demo=true`, treat it strictly "
+        "as a synthetic demo reference, never as a genuine historical organizational incident.\n"
+        if active_rag
+        else ""
+    )
+
     system_prompt = (
         "You are SentinelAI's SOC Remediation & Detection Engineer.\n"
         f"{framed_alert.system_directive}\n"
+        f"{rag_directive}"
         "STRICT REMEDIATION & SIGMA RULES:\n"
         "1. Every containment and eradication/recovery ActionStep MUST set "
         "`requires_human_approval=true`. SentinelAI NEVER auto-executes containment.\n"
@@ -242,7 +377,8 @@ def build_remediation_prompts(
         "   - `level`: one of informational, low, medium, high, critical\n"
         "   - `tags`: optional list of `attack.<tactic>` and `attack.tXXXX` lowercase tags "
         "matching ONLY the confirmed MITRE mappings.\n"
-        "5. Never include secrets, unsafe YAML tags (`!!python/...`), or unverified claims."
+        "5. Never include secrets, unsafe YAML tags (`!!python/...`), or unverified claims.\n"
+        f"{rag_guidance}"
     )
 
     repair_section = ""
@@ -253,15 +389,24 @@ def build_remediation_prompts(
             "\n\nREPAIR PASS REQUIRED — PREVIOUS SIGMA / REMEDIATION FAILED VALIDATION:\n"
             f"Verification Diff: {diff_json}\n"
             f"Sigma Validator Errors: {sigma_err_json}\n"
-            "Fix every invalid Sigma YAML rule to pass safe YAML and Sigma schema checks.\n"
+            "Fix every invalid Sigma YAML rule or ungrounded `source_chunk_id`.\n"
         )
 
+    rag_section = (
+        f"\n\nRetrieved Playbooks, Sigma Templates & Reference Knowledge:\n"
+        f"{framed_rag.framed_content}"
+        if framed_rag is not None
+        else ""
+    )
+    failed_cols = list(rag_failed_collections or [])
     user_prompt = (
         "Produce a RemediationPlanOutput with prioritized human-approved containment/eradication "
         "steps, escalation notes, and draft Sigma YAML detection rule(s) where appropriate.\n\n"
+        f"RAG Status: rag_degraded={rag_degraded}, rag_failed_collections={failed_cols}\n"
         f"Threat Analysis:\n{json.dumps(redacted_analysis, indent=2)}\n\n"
         f"SOC Context:\n{json.dumps(redacted_soc, indent=2)}\n\n"
         f"Alert Telemetry:\n{framed_alert.framed_content}"
+        f"{rag_section}"
         f"{repair_section}"
     )
     return system_prompt, user_prompt

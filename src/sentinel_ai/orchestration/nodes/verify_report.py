@@ -10,6 +10,7 @@ from uuid import UUID
 from sentinel_ai.config.logging import get_logger
 from sentinel_ai.domain.schemas.investigation import (
     AllowlistConflict,
+    CVECorrelation,
     EvidenceClaim,
     EvidenceItem,
     EvidenceProvenance,
@@ -17,12 +18,13 @@ from sentinel_ai.domain.schemas.investigation import (
     InferredConclusion,
     MitreMapping,
     RemediationPlanOutput,
+    RetrievedChunk,
     ThreatAnalysisOutput,
     VerificationDiff,
     VerificationOutput,
 )
 from sentinel_ai.orchestration.state import InvestigationRuntime, InvestigationState
-from sentinel_ai.security.mitre_validator import normalize_tactic
+from sentinel_ai.security.mitre_validator import normalize_tactic, normalize_technique_name
 from sentinel_ai.security.redactor import Redactor
 from sentinel_ai.security.sigma_validator import validate_sigma_rule
 
@@ -245,6 +247,20 @@ def _sanitize_report_structures(
             }
         )
 
+    cve_correlations = [
+        corr.model_copy(update={"relevance": _clean(corr.relevance)})
+        for corr in report.cve_correlations
+    ]
+    retrieved_knowledge = [
+        chunk.model_copy(
+            update={
+                "title": _clean(chunk.title),
+                "content": _clean(chunk.content),
+            }
+        )
+        for chunk in report.retrieved_knowledge
+    ]
+
     return report.model_copy(
         update={
             "executive_summary": _clean(report.executive_summary),
@@ -252,6 +268,8 @@ def _sanitize_report_structures(
             "inferred_conclusions": inferred,
             "evidence_items": evidence_items,
             "provenance": provenance,
+            "cve_correlations": cve_correlations,
+            "retrieved_knowledge": retrieved_knowledge,
             "ioc_enrichments": ioc_enrichments,
             "allowlist_match": allowlist_match,
             "allowlist_conflicts": allowlist_conflicts,
@@ -344,13 +362,52 @@ def _render_markdown_report(
         )
         for m in report.mitre_mappings:
             refs = ", ".join(f"`{r}`" for r in m.evidence_refs)
+            chunk_suffix = f" (rag: `{m.rag_chunk_id}`)" if m.rag_chunk_id else ""
             lines.append(
                 f"| `{m.technique_id}` | {_escape_md_inline(m.technique_name)} "
-                f"| `{m.tactic}` | {m.confidence:.2f} | {refs} |"
+                f"| `{m.tactic}` | {m.confidence:.2f} | {refs}{chunk_suffix} |"
             )
     else:
         lines.append("- No verified MITRE ATT&CK mappings.")
     lines.append("")
+
+    if report.cve_correlations:
+        lines.extend(
+            [
+                "## CVE & KEV Correlations",
+                "| CVE ID | CISA KEV | CVSS | Relevance | RAG Chunk ID |",
+                "| :--- | :---: | :---: | :--- | :--- |",
+            ]
+        )
+        for corr in report.cve_correlations:
+            cvss_str = f"{corr.cvss_score:.1f}" if corr.cvss_score is not None else "n/a"
+            lines.append(
+                f"| `{corr.cve_id}` | `{corr.is_kev}` | `{cvss_str}` "
+                f"| {_escape_md_inline(corr.relevance)} | `{corr.rag_chunk_id or '-'}` |"
+            )
+        lines.append("")
+
+    if report.retrieved_knowledge:
+        lines.extend(
+            [
+                "## Retrieved Knowledge & Provenance",
+                "| Chunk ID | Collection | Source ID | Source | Version | Score | Origin |",
+                "| :--- | :--- | :--- | :--- | :--- | :---: | :--- |",
+            ]
+        )
+        for chunk in report.retrieved_knowledge:
+            origin = (
+                "`SYNTHETIC DEMO`"
+                if chunk.is_synthetic
+                else f"`{chunk.metadata.get('data_origin', 'reference_feed')}`"
+            )
+            lines.append(
+                f"| `{chunk.chunk_id}` | `{chunk.collection}` | `{chunk.external_id}` "
+                f"| `{_escape_md_inline(chunk.source)}` "
+                f"| `{_escape_md_inline(chunk.document_version)}` "
+                f"| {chunk.score:.4f} | {origin} |"
+            )
+        lines.append("")
 
     lines.append("## Threat Intelligence Enrichment (Defanged IOCs)")
     if report.ioc_enrichments:
@@ -468,21 +525,61 @@ def _build_standard_limitations(
     runtime: InvestigationRuntime,
 ) -> list[str]:
     meta = runtime.mitre_catalog.metadata
-    limitations: list[str] = [
-        (
+    rag_evidence: list[RetrievedChunk] = list(state.get("rag_evidence", []))
+    rag_degraded = bool(state.get("rag_degraded", False))
+    rag_failed_cols = list(state.get("rag_failed_collections", []))
+    has_mitre_rag = any(c.collection == "mitre_attack" for c in rag_evidence)
+    has_vuln_rag = any(c.collection == "vulnerabilities" for c in rag_evidence)
+    has_synthetic_incident = any(
+        c.collection == "incident_knowledge" and c.is_synthetic for c in rag_evidence
+    )
+
+    limitations: list[str] = []
+    if has_mitre_rag:
+        mitre_versions = sorted(
+            {
+                str(c.metadata.get("source_version") or c.document_version)
+                for c in rag_evidence
+                if c.collection == "mitre_attack"
+            }
+        )
+        limitations.append(
+            "MITRE ATT&CK attribution used hybrid Qdrant RAG (`mitre_attack`, versions: "
+            f"{', '.join(mitre_versions[:3])}) with the curated local Enterprise "
+            f"v{meta.attack_version} catalogue as fallback."
+        )
+    else:
+        limitations.append(
             f"MITRE ATT&CK validation uses the curated local Enterprise v{meta.attack_version} "
             f"reference catalogue (catalog v{meta.catalog_version}, updated {meta.updated_at}, "
-            f"{runtime.mitre_catalog.technique_count} techniques; NOT comprehensive). "
-            "Full Enterprise ATT&CK STIX RAG ingestion is deferred to Phase 4."
+            f"{runtime.mitre_catalog.technique_count} techniques; NOT comprehensive)."
         )
-    ]
+
+    if rag_degraded:
+        failed_str = ", ".join(sorted(set(rag_failed_cols))) or "unspecified"
+        limitations.append(
+            f"Knowledge retrieval was partially or fully degraded for collection(s): "
+            f"{failed_str}; results from healthy collections were preserved and missing "
+            "collections fell back safely."
+        )
+
+    if has_synthetic_incident:
+        limitations.append(
+            "Retrieved `incident_knowledge` entries are clearly labeled SYNTHETIC DEMO POC "
+            "reference cases and do NOT represent genuine historical organizational incidents."
+        )
 
     alert = state["canonical_alert"]
-    if alert.extracted_cves:
+    if alert.extracted_cves and not has_vuln_rag:
+        reason_suffix = (
+            "because Phase 4 RAG knowledge retrieval is not attached."
+            if runtime.knowledge_retriever is None
+            else "because no matching `vulnerabilities` RAG records were retrieved."
+        )
         limitations.append(
             "CVE identifier(s) referenced in alert metadata "
             f"({', '.join(sorted(set(alert.extracted_cves)))}) were NOT correlated against "
-            "NVD/CISA KEV; CVE enrichment and RAG correlation are deferred to Phase 4."
+            f"NVD/CISA KEV {reason_suffix}"
         )
 
     ioc_enrichments = state.get("ioc_enrichments", [])
@@ -505,6 +602,38 @@ def _build_standard_limitations(
         )
 
     return limitations
+
+
+def _validate_mitre_against_rag(
+    mapping: MitreMapping,
+    chunk: RetrievedChunk,
+) -> list[str]:
+    """Validate a MitreMapping against a specific retrieved `mitre_attack` RAG chunk."""
+    errors: list[str] = []
+    if chunk.collection != "mitre_attack":
+        errors.append(
+            f"{mapping.technique_id}: rag_chunk_id '{chunk.chunk_id}' is not from 'mitre_attack'"
+        )
+        return errors
+    if chunk.external_id.strip().upper() != mapping.technique_id.strip().upper():
+        errors.append(
+            f"{mapping.technique_id}: rag_chunk_id '{chunk.chunk_id}' belongs to "
+            f"'{chunk.external_id}', not '{mapping.technique_id}'"
+        )
+    expected_name = str(chunk.metadata.get("technique_name") or chunk.title).strip()
+    if normalize_technique_name(mapping.technique_name) != normalize_technique_name(expected_name):
+        errors.append(
+            f"Technique name mismatch for {mapping.technique_id}: got "
+            f"'{mapping.technique_name}', expected '{expected_name}'"
+        )
+    chunk_tactics = [normalize_tactic(str(t)) for t in (chunk.metadata.get("tactics") or [])]
+    norm_tactic = normalize_tactic(mapping.tactic)
+    if chunk_tactics and norm_tactic not in chunk_tactics:
+        errors.append(
+            f"Invalid tactic '{mapping.tactic}' for {mapping.technique_id}; "
+            f"allowed tactics: {', '.join(sorted(set(chunk_tactics)))}"
+        )
+    return errors
 
 
 def make_verify_and_report_node(
@@ -645,19 +774,57 @@ def make_verify_and_report_node(
                 if ref not in valid_evidence_ids:
                     ungrounded_evidence_refs_set.add(ref)
 
-        # MITRE ATT&CK verification: local versioned catalogue + evidence-ref grounding
+        # Index retrieved RAG chunks for deterministic citation & grounding checks
+        rag_evidence: list[RetrievedChunk] = list(state.get("rag_evidence", []))
+        rag_by_id: dict[str, RetrievedChunk] = {c.chunk_id: c for c in rag_evidence}
+        mitre_rag_by_tid: dict[str, list[RetrievedChunk]] = {}
+        vuln_rag_by_cve: dict[str, list[RetrievedChunk]] = {}
+        for chunk in rag_evidence:
+            if chunk.collection == "mitre_attack":
+                mitre_rag_by_tid.setdefault(chunk.external_id.upper(), []).append(chunk)
+            elif chunk.collection == "vulnerabilities":
+                vuln_rag_by_cve.setdefault(chunk.external_id.upper(), []).append(chunk)
+
+        ungrounded_chunk_ids_set: set[str] = set()
+
+        # MITRE ATT&CK verification: retrieved `mitre_attack` RAG chunks OR local catalogue
         invalid_mitre_reasons: list[str] = []
         valid_mitre_mappings: list[MitreMapping] = []
         for mapping in analysis.mitre_mappings:
-            cat_res = runtime.mitre_catalog.validate_mapping(
-                technique_id=mapping.technique_id,
-                technique_name=mapping.technique_name,
-                tactic=mapping.tactic,
-            )
+            mapping_errors: list[str] = []
+            if mapping.rag_chunk_id is not None:
+                rag_chunk = rag_by_id.get(mapping.rag_chunk_id)
+                if rag_chunk is None:
+                    ungrounded_chunk_ids_set.add(mapping.rag_chunk_id)
+                    mapping_errors.append(
+                        f"{mapping.technique_id}: ungrounded rag_chunk_id "
+                        f"'{mapping.rag_chunk_id}'"
+                    )
+                else:
+                    rag_errs = _validate_mitre_against_rag(mapping, rag_chunk)
+                    if rag_errs:
+                        if rag_chunk.collection != "mitre_attack":
+                            ungrounded_chunk_ids_set.add(mapping.rag_chunk_id)
+                        mapping_errors.extend(rag_errs)
+            else:
+                rag_candidates = mitre_rag_by_tid.get(mapping.technique_id.upper(), [])
+                if rag_candidates:
+                    best_rag_errs = min(
+                        (_validate_mitre_against_rag(mapping, c) for c in rag_candidates),
+                        key=len,
+                    )
+                    mapping_errors.extend(best_rag_errs)
+                else:
+                    cat_res = runtime.mitre_catalog.validate_mapping(
+                        technique_id=mapping.technique_id,
+                        technique_name=mapping.technique_name,
+                        tactic=mapping.tactic,
+                    )
+                    mapping_errors.extend(cat_res.errors)
+
             bad_refs = [ref for ref in mapping.evidence_refs if ref not in valid_evidence_ids]
             ungrounded_evidence_refs_set.update(bad_refs)
 
-            mapping_errors: list[str] = list(cat_res.errors)
             if not mapping.evidence_refs:
                 mapping_errors.append(f"{mapping.technique_id}: missing required evidence_refs")
             elif bad_refs:
@@ -669,18 +836,60 @@ def make_verify_and_report_node(
             if mapping_errors:
                 invalid_mitre_reasons.extend(mapping_errors)
             else:
-                # Normalize tactic slug to canonical form
                 valid_mitre_mappings.append(
                     mapping.model_copy(update={"tactic": normalize_tactic(mapping.tactic)})
                 )
 
-        # CVE deferral: no CVE lookup source in Phase 0-2 -> reject LLM CVE correlations
-        ungrounded_cve_ids = sorted({c.cve_id for c in analysis.cve_correlations})
+        # CVE/KEV verification: strictly grounded in retrieved `vulnerabilities` RAG chunks
+        ungrounded_cve_ids_set: set[str] = set()
+        valid_cve_correlations: list[CVECorrelation] = []
+        for corr in analysis.cve_correlations:
+            cve_key = corr.cve_id.strip().upper()
+            matching_vuln_chunks = vuln_rag_by_cve.get(cve_key, [])
+            if not matching_vuln_chunks:
+                ungrounded_cve_ids_set.add(corr.cve_id)
+                if corr.rag_chunk_id is not None and corr.rag_chunk_id not in rag_by_id:
+                    ungrounded_chunk_ids_set.add(corr.rag_chunk_id)
+                continue
 
-        # Sigma YAML validation via Phase 0 validate_sigma_rule()
+            cve_valid = True
+            if corr.rag_chunk_id is not None:
+                cited_chunk = rag_by_id.get(corr.rag_chunk_id)
+                if (
+                    cited_chunk is None
+                    or cited_chunk.collection != "vulnerabilities"
+                    or cited_chunk.external_id.upper() != cve_key
+                ):
+                    ungrounded_chunk_ids_set.add(corr.rag_chunk_id)
+                    ungrounded_cve_ids_set.add(corr.cve_id)
+                    cve_valid = False
+
+            if cve_valid and corr.is_kev:
+                any_kev = any(bool(c.metadata.get("is_kev")) for c in matching_vuln_chunks)
+                if not any_kev:
+                    ungrounded_cve_ids_set.add(corr.cve_id)
+                    cve_valid = False
+
+            if cve_valid:
+                valid_cve_correlations.append(corr)
+
+        ungrounded_cve_ids = sorted(ungrounded_cve_ids_set)
+
+        # Remediation playbook citation & Sigma YAML validation
         sigma_errors: dict[str, list[str]] = {}
         valid_sigma_rules = []
+        remediation_bad_chunks: set[str] = set()
         if remediation is not None:
+            for step in (*remediation.containment_steps, *remediation.eradication_recovery_steps):
+                if step.source_chunk_id is not None:
+                    ref_chunk = rag_by_id.get(step.source_chunk_id)
+                    if ref_chunk is None or ref_chunk.collection not in {
+                        "playbooks_rules",
+                        "incident_knowledge",
+                    }:
+                        remediation_bad_chunks.add(step.source_chunk_id)
+                        ungrounded_chunk_ids_set.add(step.source_chunk_id)
+
             for draft in remediation.sigma_rules:
                 if draft.format == "sigma":
                     sigma_res = validate_sigma_rule(draft.rule_body)
@@ -705,20 +914,24 @@ def make_verify_and_report_node(
             ungrounded_evidence_refs=sorted(ungrounded_evidence_refs_set),
             ungrounded_mitre_ids=sorted(set(invalid_mitre_reasons)),
             ungrounded_cve_ids=ungrounded_cve_ids,
-            ungrounded_chunk_ids=[],
+            ungrounded_chunk_ids=sorted(ungrounded_chunk_ids_set),
             invalid_sigma_titles=sorted(sigma_errors.keys()),
             leaked_secret_fields=leaked_secret_fields,
         )
 
+        analysis_bad_chunks = ungrounded_chunk_ids_set - remediation_bad_chunks
         analysis_failed = bool(
             diff.ungrounded_ioc_ids
             or diff.ungrounded_evidence_refs
             or diff.ungrounded_mitre_ids
             or diff.ungrounded_cve_ids
+            or analysis_bad_chunks
             or "threat_analysis" in diff.leaked_secret_fields
         )
         remediation_failed = bool(
-            diff.invalid_sigma_titles or "remediation_plan" in diff.leaked_secret_fields
+            diff.invalid_sigma_titles
+            or remediation_bad_chunks
+            or "remediation_plan" in diff.leaked_secret_fields
         )
         passed = not analysis_failed and not remediation_failed
 
@@ -767,7 +980,9 @@ def make_verify_and_report_node(
             for bad_mitre in diff.ungrounded_mitre_ids:
                 stripped_items.append(f"invalid_mitre:{bad_mitre}")
             for bad_cve in diff.ungrounded_cve_ids:
-                stripped_items.append(f"unsupported_phase3_cve:{bad_cve}")
+                stripped_items.append(f"ungrounded_cve:{bad_cve}")
+            for bad_chunk in diff.ungrounded_chunk_ids:
+                stripped_items.append(f"ungrounded_chunk:{bad_chunk}")
             for bad_sigma in diff.invalid_sigma_titles:
                 stripped_items.append(f"invalid_sigma:{bad_sigma}")
             for secret_field in diff.leaked_secret_fields:
@@ -807,15 +1022,31 @@ def make_verify_and_report_node(
                     "inferred_conclusions": clean_inferred,
                     "attack_timeline": clean_timeline,
                     "mitre_mappings": valid_mitre_mappings,
-                    "cve_correlations": [],
+                    "cve_correlations": valid_cve_correlations,
                     "cited_ioc_ids": [
                         i for i in analysis.cited_ioc_ids if i in valid_ioc_ids
                     ],
                 }
             )
             if clean_remediation is not None:
+                clean_containment = [
+                    step.model_copy(update={"source_chunk_id": None})
+                    if step.source_chunk_id in remediation_bad_chunks
+                    else step
+                    for step in clean_remediation.containment_steps
+                ]
+                clean_eradication = [
+                    step.model_copy(update={"source_chunk_id": None})
+                    if step.source_chunk_id in remediation_bad_chunks
+                    else step
+                    for step in clean_remediation.eradication_recovery_steps
+                ]
                 clean_remediation = clean_remediation.model_copy(
-                    update={"sigma_rules": valid_sigma_rules}
+                    update={
+                        "containment_steps": clean_containment,
+                        "eradication_recovery_steps": clean_eradication,
+                        "sigma_rules": valid_sigma_rules,
+                    }
                 )
 
             warnings.append(
@@ -827,7 +1058,7 @@ def make_verify_and_report_node(
             clean_analysis = analysis.model_copy(
                 update={
                     "mitre_mappings": valid_mitre_mappings,
-                    "cve_correlations": [],
+                    "cve_correlations": valid_cve_correlations,
                 }
             )
             verification_status = "verified"
@@ -852,12 +1083,12 @@ def make_verify_and_report_node(
                 "Re-verify external IOC reputation once live threat-intelligence provider "
                 "credentials or connectivity are available."
             )
-        if alert.extracted_cves and not any(
+        if alert.extracted_cves and not vuln_rag_by_cve and not any(
             "cve" in q.lower() for q in unresolved_questions
         ):
             unresolved_questions.append(
                 "Assess exploitability and CISA KEV status for alert-referenced CVE(s) "
-                "once Phase 4 CVE/RAG correlation is enabled."
+                "against NVD/KEV feeds (no matching `vulnerabilities` RAG chunks retrieved)."
             )
 
         report = FinalInvestigationReport(
@@ -875,7 +1106,8 @@ def make_verify_and_report_node(
             allowlist_conflicts=allowlist_conflicts,
             soc_context=state.get("soc_context"),
             mitre_mappings=list(clean_analysis.mitre_mappings),
-            cve_correlations=[],
+            cve_correlations=list(clean_analysis.cve_correlations),
+            retrieved_knowledge=list(rag_evidence),
             ioc_enrichments=ioc_enrichments,
             remediation_plan=clean_remediation,
             verification_status="verified" if verification_status == "verified" else "degraded",

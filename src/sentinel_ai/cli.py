@@ -104,6 +104,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional file path to save the rendered investigation report.",
     )
+    investigate_parser.add_argument(
+        "--no-rag",
+        action="store_true",
+        help="Disable Phase 4 Qdrant hybrid RAG retrieval for this investigation.",
+    )
 
     ingest_parser = subparsers.add_parser(
         "ingest",
@@ -224,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 async def _run_investigate_command(args: argparse.Namespace) -> int:
+    from sentinel_ai.rag.qdrant_store import QdrantKnowledgeRetriever, create_knowledge_retriever
     from sentinel_ai.services.investigation_runner import InvestigationRunnerService
 
     settings = load_settings()
@@ -238,9 +244,14 @@ async def _run_investigate_command(args: argparse.Namespace) -> int:
         stream=sys.stderr,
     )
 
+    retriever: QdrantKnowledgeRetriever | None = None
+    if settings.sentinel_rag_enabled and not bool(args.no_rag):
+        retriever = create_knowledge_retriever(settings)
+
     runner = InvestigationRunnerService(
         settings,
         mcp_transport=args.mcp_transport,
+        knowledge_retriever=retriever,
     )
     try:
         if args.alert_file is not None:
@@ -256,6 +267,8 @@ async def _run_investigate_command(args: argparse.Namespace) -> int:
             )
     finally:
         await runner.close()
+        if retriever is not None:
+            retriever.close()
 
     if outcome.report is None:
         print("Investigation completed without a final report.", file=sys.stderr)
