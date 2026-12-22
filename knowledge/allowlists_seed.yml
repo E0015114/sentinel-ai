@@ -1,0 +1,11 @@
+# Deterministic benign suppression rules for Stage 1a triage short-circuiting.
+allowlists:
+  benign_domains:
+    - "update.microsoft.com"
+    - "windowsupdate.microsoft.com"
+    - "telemetry.corp.local"
+  benign_ips:
+    - "10.10.1.53"
+  benign_alert_titles:
+    - "Scheduled Vulnerability Scanner Authorized Sweep"
+    - "Internal Backup Agent Nightly Snapshot"

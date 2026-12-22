@@ -1,0 +1,254 @@
+"""Investigation lifecycle, agent output contracts, RAG chunk, and final report schemas."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, Literal
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from sentinel_ai.domain.schemas.alert import CanonicalAlert
+from sentinel_ai.domain.schemas.approval import AnalystDecision, InterruptPayload
+from sentinel_ai.domain.schemas.mcp import (
+    CVEEnrichmentResult,
+    IOCEnrichmentResult,
+    SocContextResult,
+)
+
+InvestigationStatus = Literal[
+    "queued",
+    "running",
+    "awaiting_approval",
+    "completed",
+    "failed_retryable",
+    "failed",
+    "cancelled",
+]
+
+AlertCategory = Literal[
+    "malware",
+    "credential_access",
+    "lateral_movement",
+    "c2_beaconing",
+    "reconnaissance",
+    "data_exfiltration",
+    "web_exploit",
+    "policy_violation",
+    "benign_activity",
+    "other",
+]
+
+VerdictType = Literal[
+    "true_positive",
+    "benign_positive",
+    "false_positive",
+    "suspicious_needs_escalation",
+]
+
+InvestigationSeverity = Literal["low", "medium", "high", "critical"]
+
+
+class BudgetUsage(BaseModel):
+    """Cumulative token and compute latency accounting for an investigation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    elapsed_ms: int = Field(default=0, ge=0)
+    llm_calls: int = Field(default=0, ge=0)
+
+    @property
+    def total_tokens(self) -> int:
+        """Total prompt + completion tokens consumed."""
+        return self.prompt_tokens + self.completion_tokens
+
+
+class RetrievedChunk(BaseModel):
+    """Hybrid RAG chunk returned by KnowledgeRetriever with full provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1, max_length=128)
+    collection: Literal["mitre_attack", "vulnerabilities", "playbooks_rules"]
+    external_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=300)
+    content: str = Field(min_length=1)
+    score: float
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TriageOutput(BaseModel):
+    """Stage 1b Fast-LLM structured triage classification contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    alert_category: AlertCategory
+    initial_severity: InvestigationSeverity
+    false_positive_likelihood: float = Field(ge=0.0, le=1.0)
+    fast_path_close: bool = False
+    investigation_hypotheses: list[str] = Field(default_factory=list, max_length=4)
+    rationale: str = Field(min_length=1, max_length=500)
+
+
+class TimelineEvent(BaseModel):
+    """Grounded event in the reconstructed attack timeline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: str = Field(min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=500)
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class MitreMapping(BaseModel):
+    """MITRE ATT&CK technique attribution grounded to a retrieved RAG chunk."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    technique_id: str = Field(pattern=r"^T\d{4}(?:\.\d{3})?$")
+    technique_name: str = Field(min_length=1, max_length=200)
+    tactic: str = Field(min_length=1, max_length=128)
+    confidence: float = Field(ge=0.0, le=1.0)
+    evidence_refs: list[str] = Field(default_factory=list)
+    rag_chunk_id: str = Field(min_length=1, max_length=128)
+
+
+class CVECorrelation(BaseModel):
+    """Vulnerability correlation grounded to enrichment or RAG evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cve_id: str = Field(pattern=r"^CVE-\d{4}-\d{4,7}$")
+    is_kev: bool = False
+    cvss_score: float | None = Field(default=None, ge=0.0, le=10.0)
+    relevance: str = Field(min_length=1, max_length=500)
+    rag_chunk_id: str | None = Field(default=None, max_length=128)
+
+
+class ThreatAnalysisOutput(BaseModel):
+    """Stage 3 Reasoning-LLM structured threat and MITRE correlation contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: VerdictType
+    severity: InvestigationSeverity
+    confidence: float = Field(ge=0.0, le=1.0)
+    executive_summary: str = Field(min_length=1, max_length=2500)
+    attack_timeline: list[TimelineEvent] = Field(default_factory=list)
+    mitre_mappings: list[MitreMapping] = Field(default_factory=list)
+    cve_correlations: list[CVECorrelation] = Field(default_factory=list)
+    cited_ioc_ids: list[str] = Field(default_factory=list)
+    conflicting_signals: list[str] = Field(default_factory=list)
+
+
+class ActionStep(BaseModel):
+    """Human-approved containment or eradication playbook step (never auto-executed in v1)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    priority: int = Field(ge=1, le=5)
+    action: str = Field(min_length=1, max_length=600)
+    target: str = Field(min_length=1, max_length=255)
+    requires_human_approval: Literal[True] = True
+    rollback_notes: str = Field(default="", max_length=500)
+    source_chunk_id: str | None = Field(default=None, max_length=128)
+
+
+class DetectionRuleDraft(BaseModel):
+    """Draft Sigma or KQL detection rule (inert text output)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
+    format: Literal["sigma", "kql"]
+    rule_body: str = Field(min_length=1, max_length=16_384)
+    mitre_technique_ids: list[str] = Field(default_factory=list)
+    tuning_notes: str = Field(default="", max_length=1000)
+
+
+class RemediationPlanOutput(BaseModel):
+    """Stage 4 Reasoning-LLM remediation playbook and detection draft contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    containment_steps: list[ActionStep] = Field(default_factory=list)
+    eradication_recovery_steps: list[ActionStep] = Field(default_factory=list)
+    sigma_rules: list[DetectionRuleDraft] = Field(default_factory=list)
+    escalation_notes: str = Field(default="", max_length=1500)
+
+
+class VerificationDiff(BaseModel):
+    """Explicit ungrounded citations or invalid rules identified by Stage 5."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ungrounded_ioc_ids: list[str] = Field(default_factory=list)
+    ungrounded_mitre_ids: list[str] = Field(default_factory=list)
+    ungrounded_cve_ids: list[str] = Field(default_factory=list)
+    ungrounded_chunk_ids: list[str] = Field(default_factory=list)
+    invalid_sigma_titles: list[str] = Field(default_factory=list)
+    leaked_secret_fields: list[str] = Field(default_factory=list)
+
+
+class VerificationOutput(BaseModel):
+    """Stage 5 deterministic evidence verification result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    passed: bool
+    status: Literal["verified", "retrying", "degraded"]
+    diff: VerificationDiff = Field(default_factory=VerificationDiff)
+    stripped_items: list[str] = Field(default_factory=list)
+
+
+class FinalInvestigationReport(BaseModel):
+    """Compiled final investigation report (JSON + escaped Markdown)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID
+    alert_id: UUID
+    verdict: VerdictType
+    severity: InvestigationSeverity
+    confidence: float = Field(ge=0.0, le=1.0)
+    executive_summary: str
+    mitre_mappings: list[MitreMapping] = Field(default_factory=list)
+    cve_correlations: list[CVECorrelation] = Field(default_factory=list)
+    ioc_enrichments: list[IOCEnrichmentResult] = Field(default_factory=list)
+    remediation_plan: RemediationPlanOutput | None = None
+    analyst_decision: AnalystDecision | None = None
+    verification_status: Literal["verified", "degraded"] = "verified"
+    warnings: list[str] = Field(default_factory=list)
+    markdown_report: str = Field(default="")
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class InvestigationRecord(BaseModel):
+    """Top-level investigation read model exposed by API and repositories."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    investigation_id: UUID = Field(default_factory=uuid4)
+    alert_id: UUID
+    status: InvestigationStatus = "queued"
+    verdict: VerdictType | None = None
+    severity: InvestigationSeverity | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    hitl_required: bool = False
+    interrupt_payload: InterruptPayload | None = None
+    canonical_alert: CanonicalAlert | None = None
+    triage_result: TriageOutput | None = None
+    ioc_enrichments: list[IOCEnrichmentResult] = Field(default_factory=list)
+    cve_enrichments: list[CVEEnrichmentResult] = Field(default_factory=list)
+    soc_context: SocContextResult | None = None
+    threat_analysis: ThreatAnalysisOutput | None = None
+    remediation_plan: RemediationPlanOutput | None = None
+    final_report: FinalInvestigationReport | None = None
+    budget_usage: BudgetUsage = Field(default_factory=BudgetUsage)
+    warnings: list[str] = Field(default_factory=list)
+    error_code: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

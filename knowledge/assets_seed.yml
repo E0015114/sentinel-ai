@@ -1,0 +1,30 @@
+# Version-controlled local asset inventory for SentinelAI v1.
+# Loaded into Domain DB during initialization and reloadable via `sentinel assets import`.
+assets:
+  - asset_id: "asset-dc-01"
+    hostname: "dc01.corp.local"
+    internal_ip: "10.10.1.10"
+    criticality: "crown_jewel"
+    owner_team: "identity-infrastructure"
+    tags: ["domain-controller", "tier-0", "windows-server"]
+
+  - asset_id: "asset-fin-srv-02"
+    hostname: "fin-app02.corp.local"
+    internal_ip: "10.20.4.22"
+    criticality: "high"
+    owner_team: "finance-engineering"
+    tags: ["pci", "linux", "production"]
+
+  - asset_id: "asset-wks-104"
+    hostname: "wks-jdoe-104.corp.local"
+    internal_ip: "10.30.12.104"
+    criticality: "medium"
+    owner_team: "corporate-it"
+    tags: ["workstation", "windows-11"]
+
+  - asset_id: "asset-lab-test-01"
+    hostname: "lab-sandbox01.corp.local"
+    internal_ip: "10.99.0.15"
+    criticality: "low"
+    owner_team: "security-engineering"
+    tags: ["sandbox", "non-prod"]

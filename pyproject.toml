@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sentinel-ai"
+version = "0.1.0"
+description = "SentinelAI — Agentic Cybersecurity Intelligence Platform for Tier 1-2 SOC Operations"
+readme = "ARCHITECTURE_BLUEPRINT.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.7.0,<3.0.0",
+    "pyyaml>=6.0.2,<7.0.0",
+    "structlog>=24.4.0,<26.0.0",
+    "tldextract>=5.1.2,<6.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pytest>=8.3.4",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+    "types-pyyaml>=6.0.12.20241230",
+]
+
+[project.scripts]
+sentinel = "sentinel_ai.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sentinel_ai"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "S", "C4", "SIM", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S104", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+mypy_path = "src"
+packages = ["sentinel_ai"]
+
+[[tool.mypy.overrides]]
+module = ["tldextract.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q --strict-markers"
+markers = [
+    "unit: Pure offline deterministic unit tests",
+    "security: Security guardrail and adversarial unit tests",
+    "llm_contract: Live cross-provider LLM structured-output tests",
+    "llm_eval: Live golden-alert evaluation tests",
+]

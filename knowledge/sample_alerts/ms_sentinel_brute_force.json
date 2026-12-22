@@ -1,0 +1,40 @@
+{
+  "source_system": "ms_sentinel",
+  "external_alert_id": "SENT-INC-4410",
+  "payload": {
+    "AlertDisplayName": "Suspected Kerberoasting and Brute Force against Domain Controller",
+    "Description": "Multiple failed authentication attempts from 91.214.124.99 targeting dc01.corp.local citing CVE-2023-23397.",
+    "Severity": "Critical",
+    "TimeGenerated": "2026-12-20T18:10:00Z",
+    "Entities": [
+      {
+        "Type": "host",
+        "HostName": "dc01.corp.local",
+        "OSFamily": "Windows"
+      },
+      {
+        "Type": "account",
+        "Name": "admin_backup",
+        "UPNSuffix": "corp.local"
+      },
+      {
+        "Type": "ip",
+        "Address": "91.214.124.99"
+      },
+      {
+        "Type": "ip",
+        "Address": "10.10.1.10"
+      },
+      {
+        "Type": "process",
+        "ProcessId": "3310",
+        "CommandLine": "rubeus.exe kerberoast /outfile:hashes.txt",
+        "ImageFile": { "Name": "rubeus.exe" }
+      },
+      {
+        "Type": "url",
+        "Url": "https://exfil-drop.example.org/upload"
+      }
+    ]
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "source_system": "canonical",
+  "external_alert_id": "CAN-2026-0001",
+  "payload": {
+    "title": "Suspicious Outbound C2 Beaconing to Malicious Infrastructure",
+    "description": "Endpoint wks-jdoe-104.corp.local initiated periodic HTTPS beacons to 185.220.101.45 and evil-c2-stage.example[.]com referencing CVE-2024-3094.",
+    "severity": "high",
+    "timestamp": "2026-12-20T14:22:10Z",
+    "host": {
+      "hostname": "wks-jdoe-104.corp.local",
+      "internal_ips": ["10.30.12.104"],
+      "os_family": "windows",
+      "asset_id": "asset-wks-104"
+    },
+    "user": {
+      "username": "jdoe",
+      "email": "jdoe@corp.local",
+      "domain": "CORP",
+      "is_privileged": false
+    },
+    "process": {
+      "name": "powershell.exe",
+      "command_line": "powershell.exe -nop -w hidden -enc SQBFAFgA",
+      "parent_name": "winword.exe",
+      "pid": 4812,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "network": {
+      "src_ip": "10.30.12.104",
+      "dst_ip": "185.220.101.45",
+      "dst_port": 443,
+      "protocol": "tcp",
+      "url": "https://evil-c2-stage.example.com/beacon/v1",
+      "domain": "evil-c2-stage.example.com",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    }
+  }
+}
