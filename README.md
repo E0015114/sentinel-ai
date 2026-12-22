@@ -6,7 +6,8 @@
 
 - **Phase 0 (Foundation)** — Complete: typed `pydantic-settings` config, secret-safe `structlog` logging, pure domain schemas & ports, deterministic SIEM alert normalizers (`canonical`, `elastic_ecs`, `ms_sentinel`), IOC extraction/defanging, and core security guardrails.
 - **Phase 1 (Backend & Persistence)** — Complete: FastAPI application factory, async SQLAlchemy 2.0 + SQLite WAL persistence behind Phase 0 repository protocols, idempotent alert ingestion service, and environment-driven `X-API-Key` RBAC authentication.
-- **Upcoming Phases** — Not yet implemented: LangGraph orchestration & agents, FastMCP servers, Qdrant hybrid RAG, background workers, and Streamlit SOC Workbench.
+- **Phase 2 (MCP Integration)** — Complete: two independent STDIO FastMCP servers (`sentinel-threat-intel` with 6 `ti_*` tools and `sentinel-soc-context` with 4 strictly read-only `soc_*` tools), explicit IOC-to-provider capability mapping, private-IOC blocking, opt-in mock mode (`SENTINEL_TI_MOCK_FALLBACK=false` default), and shared SQLite asset-seeding bootstrap.
+- **Upcoming Phases** — Not yet implemented: LangGraph orchestration & AI agents (Phase 3), Qdrant hybrid RAG (Phase 4), background workers, and Streamlit SOC Workbench.
 
 ---
 
@@ -103,6 +104,42 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/alerts \
 curl -s http://127.0.0.1:8000/api/v1/admin/status \
   -H "X-API-Key: <YOUR_ADMIN_API_KEY>"
 ```
+
+---
+
+## Phase 2: FastMCP Servers (STDIO)
+
+SentinelAI exposes two logically independent FastMCP servers over **STDIO** transport (logging strictly to `stderr` so `stdout` carries clean JSON-RPC frames):
+
+### 1. Threat Intelligence MCP Server (`sentinel-threat-intel`)
+
+- **Tools:** `ti_lookup_ip`, `ti_lookup_domain`, `ti_lookup_url`, `ti_lookup_hash`, `ti_lookup_threatfox`, `ti_lookup_urlhaus`.
+- **Providers & Optional Env Keys:** Abuse.ch ThreatFox & URLhaus (`ABUSECH_AUTH_KEY`), VirusTotal v3 (`VIRUSTOTAL_API_KEY`), AbuseIPDB v2 (`ABUSEIPDB_API_KEY`).
+- **Security & Capability Rules:** Validates all IOCs via `security/ioc_validator.py`, blocks private/internal IPs and corporate domains (`ERR_PRIVATE_IOC`) before any network call, never fetches target URLs directly, enforces vendor HTTPS allowlist with redirects disabled, and routes strictly by explicit IOC-to-provider capabilities (never querying unsupported providers such as SHA-1 on ThreatFox/URLhaus).
+- **Opt-In Mock Mode:** `SENTINEL_TI_MOCK_FALLBACK=false` by default (returns `ERR_PROVIDER_UNCONFIGURED` when no live key is configured). When explicitly enabled (`SENTINEL_TI_MOCK_FALLBACK=true`), mock responses always return `verdict="unknown"`, `risk_score=0`, `is_mock=true`, clear mock provenance, and are never combined with live provider results.
+
+### 2. SOC Context MCP Server (`sentinel-soc-context`)
+
+- **Tools (Strictly Read-Only):** `soc_search_alerts`, `soc_get_investigation_history`, `soc_lookup_asset`, `soc_get_incident_context`.
+- **Persistence:** Reuses Phase 1's SQLite database (`SENTINEL_DATABASE_URL`) and shares FastAPI's single idempotent database & asset-seeding bootstrap (`knowledge/assets_seed.yml` + `knowledge/allowlists_seed.yml`). Never fabricates missing alerts, investigations, or assets.
+
+### Launch & End-to-End STDIO Demo (PowerShell)
+
+```powershell
+# Launch Threat Intelligence MCP Server over STDIO
+uv run sentinel mcp threat-intel
+
+# Launch SOC Context MCP Server over STDIO
+uv run sentinel mcp soc-context
+
+# Run end-to-end STDIO demonstration (opt-in mock mode if no TI API keys are configured)
+uv run sentinel mcp-demo --enable-mock --seed-sample-alerts
+
+# Run end-to-end STDIO demonstration using live TI API keys from .env
+uv run sentinel mcp-demo --seed-sample-alerts
+```
+
+*(If `uv` is not on your `PATH`, invoke `.\.venv\Scripts\sentinel.exe` directly.)*
 
 ---
 

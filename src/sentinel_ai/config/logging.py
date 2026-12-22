@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from collections.abc import Iterable, MutableMapping
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 import structlog
 from pydantic import SecretStr
@@ -120,10 +121,12 @@ def configure_logging(
     log_level: str = "INFO",
     log_format: Literal["json", "console"] = "json",
     known_secrets: Iterable[str] = (),
+    stream: TextIO | None = None,
 ) -> None:
     """Configure structlog + stdlib logging with UTC ISO timestamps and secret scrubbing."""
     level_int = getattr(logging, log_level.upper(), logging.INFO)
-    logging.basicConfig(level=level_int, format="%(message)s", force=True)
+    target_stream: TextIO = stream if stream is not None else sys.stdout
+    logging.basicConfig(level=level_int, format="%(message)s", stream=target_stream, force=True)
 
     renderer: structlog.types.Processor = (
         structlog.processors.JSONRenderer()
@@ -143,7 +146,7 @@ def configure_logging(
         ],
         wrapper_class=structlog.make_filtering_bound_logger(level_int),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(),
+        logger_factory=structlog.PrintLoggerFactory(file=target_stream),
         cache_logger_on_first_use=False,
     )
 

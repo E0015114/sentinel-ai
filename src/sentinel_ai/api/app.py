@@ -15,6 +15,7 @@ from sentinel_ai.api.v1 import v1_router
 from sentinel_ai.config.logging import configure_logging, get_logger
 from sentinel_ai.config.settings import Settings, load_settings
 from sentinel_ai.orchestration.normalizers import default_normalizer_registry
+from sentinel_ai.persistence.bootstrap import initialize_soc_database
 from sentinel_ai.persistence.database import create_database_manager
 
 logger = get_logger(__name__)
@@ -36,7 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        await db_manager.init_db()
+        await initialize_soc_database(db_manager)
         logger.info(
             "sentinel_api_started",
             version=__version__,

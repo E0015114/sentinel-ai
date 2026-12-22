@@ -96,3 +96,26 @@ class InvestigationORM(Base):
         default=_utc_now,
         onupdate=_utc_now,
     )
+
+
+class AssetORM(Base):
+    """Persisted internal SOC asset inventory seeded from knowledge/assets_seed.yml."""
+
+    __tablename__ = "assets"
+    __table_args__ = (
+        Index("ix_assets_hostname", "hostname"),
+        Index("ix_assets_internal_ip", "internal_ip"),
+    )
+
+    asset_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    hostname: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    internal_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    criticality: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
+    owner_team: Mapped[str] = mapped_column(String(128), nullable=False)
+    tags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
+    )

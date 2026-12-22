@@ -89,10 +89,12 @@ class Settings(BaseSettings):
     # --- MCP Servers ---
     sentinel_threat_intel_mcp_url: str = "http://127.0.0.1:8001/mcp"
     sentinel_soc_context_mcp_url: str = "http://127.0.0.1:8002/mcp"
-    sentinel_ti_mock_fallback: bool = True
+    sentinel_mcp_http_timeout_sec: float = Field(default=8.0, ge=1.0, le=30.0)
+    sentinel_ti_mock_fallback: bool = False
 
     # --- Optional Threat Intelligence & NVD Keys ---
     nvd_api_key: SecretStr | None = None
+    abusech_auth_key: SecretStr | None = None
     virustotal_api_key: SecretStr | None = None
     abuseipdb_api_key: SecretStr | None = None
     otx_api_key: SecretStr | None = None
@@ -118,6 +120,7 @@ class Settings(BaseSettings):
         "openai_api_key",
         "anthropic_api_key",
         "nvd_api_key",
+        "abusech_auth_key",
         "virustotal_api_key",
         "abuseipdb_api_key",
         "otx_api_key",
@@ -181,6 +184,7 @@ class Settings(BaseSettings):
             self.openai_api_key,
             self.anthropic_api_key,
             self.nvd_api_key,
+            self.abusech_auth_key,
             self.virustotal_api_key,
             self.abuseipdb_api_key,
             self.otx_api_key,

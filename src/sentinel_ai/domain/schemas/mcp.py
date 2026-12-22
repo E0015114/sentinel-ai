@@ -81,6 +81,26 @@ class SocContextResult(BaseModel):
     allowlist_hits: list[str] = Field(default_factory=list)
 
 
+ToolProvenanceMode = Literal["live", "mock", "local_db", "validation_blocked", "error"]
+
+
+class ToolProvenance(BaseModel):
+    """Structured provenance metadata attached to every SentinelAI MCP tool response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: str = Field(min_length=1, max_length=64)
+    tool: str = Field(min_length=1, max_length=64)
+    source: str = Field(min_length=1, max_length=128)
+    mode: ToolProvenanceMode = "live"
+    providers_queried: list[str] = Field(default_factory=list)
+    providers_unconfigured: list[str] = Field(default_factory=list)
+    providers_unsupported: list[str] = Field(default_factory=list)
+    providers_mocked: list[str] = Field(default_factory=list)
+    provider_errors: list[str] = Field(default_factory=list)
+    note: str | None = Field(default=None, max_length=500)
+
+
 class MCPToolEnvelope(BaseModel):
     """Standard response envelope returned by all SentinelAI FastMCP tools."""
 
@@ -90,6 +110,9 @@ class MCPToolEnvelope(BaseModel):
     data: dict[str, Any] | None = None
     error_code: str | None = None
     error_message: str | None = None
+    source: str = Field(default="sentinel-mcp", max_length=128)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    provenance: ToolProvenance | None = None
     is_mock: bool = False
     cached: bool = False
     latency_ms: int = Field(default=0, ge=0)

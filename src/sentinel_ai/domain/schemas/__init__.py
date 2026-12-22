@@ -53,6 +53,8 @@ from sentinel_ai.domain.schemas.mcp import (
     MCPToolEnvelope,
     ProviderHit,
     SocContextResult,
+    ToolProvenance,
+    ToolProvenanceMode,
 )
 
 __all__ = [
@@ -95,6 +97,8 @@ __all__ = [
     "SourceSystem",
     "ThreatAnalysisOutput",
     "TimelineEvent",
+    "ToolProvenance",
+    "ToolProvenanceMode",
     "TriageOutput",
     "UserEntity",
     "VerdictType",
