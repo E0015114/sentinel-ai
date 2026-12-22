@@ -707,6 +707,7 @@ async def test_llm_router_fallback_and_stdio_mcp_smoke(tmp_path: Path) -> None:
         _env_file=None,  # type: ignore[call-arg]
         sentinel_env="test",
         sentinel_database_url=f"sqlite+aiosqlite:///{(tmp_path / 'stdio.db').as_posix()}",
+        sentinel_hitl_enabled=False,
         sentinel_ti_mock_fallback=True,
         sentinel_llm_provider="gemini",
         sentinel_fast_model="gemini-2.5-flash",
@@ -792,7 +793,7 @@ async def test_runner_fails_and_persists_failed_when_final_report_missing(
 
     monkeypatch.setattr(
         "sentinel_ai.services.investigation_runner.build_investigation_graph",
-        lambda _runtime: _NoReportGraph(),
+        lambda _runtime, **_kwargs: _NoReportGraph(),
     )
 
     runner = InvestigationRunnerService(

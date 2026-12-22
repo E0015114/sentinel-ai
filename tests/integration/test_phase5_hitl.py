@@ -16,6 +16,7 @@ from pydantic import BaseModel, SecretStr
 from sqlalchemy import update
 
 from sentinel_ai.api import create_app
+from sentinel_ai.config.logging import configure_logging
 from sentinel_ai.config.settings import Settings
 from sentinel_ai.domain.schemas.alert import RawAlertEnvelope
 from sentinel_ai.domain.schemas.approval import AnalystDecision
@@ -248,6 +249,7 @@ async def test_checkpointer_manager_persists_and_reopens_without_msgpack_warning
     tmp_path: Path,
 ) -> None:
     """Verify real AsyncSqliteSaver file write/close/reopen/resume with zero warnings."""
+    configure_logging(log_level="INFO", log_format="json")
     ckpt_path = tmp_path / "roundtrip_ckpt.db"
     raw = _sample_alert("CAN-P5-CKPT-1")
     alert = default_normalizer_registry().normalize(RawAlertEnvelope.model_validate(raw))
@@ -268,8 +270,8 @@ async def test_checkpointer_manager_persists_and_reopens_without_msgpack_warning
     )
 
     mgr1 = CheckpointerManager(str(ckpt_path))
-    await mgr1.initialize()
     try:
+        await mgr1.initialize()
         assert await mgr1.check_health() is True
         # Invoke directly using a 1-node interrupt test over real graph state types
         from langgraph.graph import END, START, StateGraph
@@ -300,8 +302,8 @@ async def test_checkpointer_manager_persists_and_reopens_without_msgpack_warning
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         mgr2 = CheckpointerManager(str(ckpt_path))
-        await mgr2.initialize()
         try:
+            await mgr2.initialize()
             g2 = builder.compile(checkpointer=mgr2.saver)
             snap = await g2.aget_state(cfg)
             assert snap.next == ("verdict_approval",)
