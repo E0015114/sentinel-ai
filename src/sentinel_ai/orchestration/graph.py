@@ -67,7 +67,7 @@ def build_investigation_graph(runtime: InvestigationRuntime) -> Any:
     guaranteeing `threat_analysis` executes strictly once, only after BOTH parallel
     enrichment branches have completed.
     """
-    builder: StateGraph[InvestigationState] = StateGraph(InvestigationState)
+    builder: Any = StateGraph(InvestigationState)
 
     builder.add_node("triage", make_triage_node(runtime))
     builder.add_node("enrich_threat_intel", make_enrich_threat_intel_node(runtime))
