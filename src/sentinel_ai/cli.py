@@ -73,7 +73,10 @@ def main(argv: list[str] | None = None) -> int:
     investigate_parser.add_argument(
         "--enable-mock-ti",
         action="store_true",
-        help="Opt into deterministic mock Threat Intelligence mode when no live TI keys are configured.",
+        help=(
+            "Opt into deterministic mock Threat Intelligence mode when no live TI keys "
+            "are configured."
+        ),
     )
     investigate_parser.add_argument(
         "--mcp-transport",

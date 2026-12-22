@@ -9,7 +9,6 @@ from sentinel_ai.domain.schemas.alert import CanonicalAlert
 from sentinel_ai.domain.schemas.investigation import (
     AllowlistConflict,
     EvidenceItem,
-    RemediationPlanOutput,
     ThreatAnalysisOutput,
     TriageOutput,
     VerificationDiff,
@@ -180,12 +179,15 @@ def build_threat_analysis_prompts(
             f"{json.dumps(repair_diff.model_dump(mode='json'), indent=2)}\n"
         )
 
+    triage_json = json.dumps(
+        triage_result.model_dump(mode="json") if triage_result else None,
+        indent=2,
+    )
     user_prompt = (
         "Analyze the collected alert, threat intelligence, and SOC context to produce a "
         "strict ThreatAnalysisOutput.\n\n"
         f"Enrichment Status: ti_degraded={ti_degraded}, soc_degraded={soc_degraded}\n"
-        f"Triage Summary:\n"
-        f"{json.dumps(triage_result.model_dump(mode='json') if triage_result else None, indent=2)}\n\n"
+        f"Triage Summary:\n{triage_json}\n\n"
         f"SOC Context:\n{json.dumps(redacted_soc, indent=2)}\n\n"
         f"Collected Evidence Catalog (cite exact evidence_id values):\n"
         f"{json.dumps(redacted_evidence, indent=2)}\n\n"
@@ -245,11 +247,13 @@ def build_remediation_prompts(
 
     repair_section = ""
     if repair_diff is not None or sigma_validation_errors:
+        diff_json = json.dumps(repair_diff.model_dump(mode="json") if repair_diff else {}, indent=2)
+        sigma_err_json = json.dumps(sigma_validation_errors or {}, indent=2)
         repair_section = (
             "\n\nREPAIR PASS REQUIRED — PREVIOUS SIGMA / REMEDIATION FAILED VALIDATION:\n"
-            f"Verification Diff: {json.dumps(repair_diff.model_dump(mode='json') if repair_diff else {}, indent=2)}\n"
-            f"Sigma Validator Errors: {json.dumps(sigma_validation_errors or {}, indent=2)}\n"
-            "Fix every invalid Sigma YAML rule so it passes strict safe YAML and Sigma schema checks.\n"
+            f"Verification Diff: {diff_json}\n"
+            f"Sigma Validator Errors: {sigma_err_json}\n"
+            "Fix every invalid Sigma YAML rule to pass safe YAML and Sigma schema checks.\n"
         )
 
     user_prompt = (

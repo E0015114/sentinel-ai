@@ -5,7 +5,6 @@ from __future__ import annotations
 import ntpath
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from sentinel_ai.config.logging import get_logger
 from sentinel_ai.domain.exceptions import LLMBudgetExceededError, LLMProviderUnavailableError
@@ -156,7 +155,10 @@ def detect_allowlist_conflicts(
             conflicts.append(
                 AllowlistConflict(
                     rule_id="privileged_account_flag",
-                    reason="Alert involves an account explicitly flagged as privileged (is_privileged=true).",
+                    reason=(
+                        "Alert involves an account explicitly flagged as privileged "
+                        "(is_privileged=true)."
+                    ),
                     field_source="user.is_privileged",
                 )
             )
@@ -249,7 +251,8 @@ def _build_alert_evidence_items(
         )
 
     summary_text = _redact(
-        f"Alert '{alert.title}' (source={alert.source_system}, external_id={alert.external_alert_id}, "
+        f"Alert '{alert.title}' (source={alert.source_system}, "
+        f"external_id={alert.external_alert_id}, "
         f"source_severity={alert.source_severity}): {alert.description[:600]}"
     )
     items.append(
@@ -367,10 +370,10 @@ def _build_alert_evidence_items(
 
 def make_triage_node(
     runtime: InvestigationRuntime,
-) -> Callable[[InvestigationState], Awaitable[dict[str, Any]]]:
+) -> Callable[[InvestigationState], Awaitable[InvestigationState]]:
     """Build the Stage 1 Triage node closure bound to InvestigationRuntime."""
 
-    async def triage_node(state: InvestigationState) -> dict[str, Any]:
+    async def triage_node(state: InvestigationState) -> InvestigationState:
         alert = state["canonical_alert"]
         logger.info(
             "stage_started",
@@ -450,7 +453,8 @@ def make_triage_node(
                 target_ioc_ids=[],
                 enrichment_steps=[],
                 investigation_hypotheses=[
-                    "Alert matches an authorized deterministic allowlist rule with no high-risk conflicts."
+                    "Alert matches an authorized deterministic allowlist rule with no "
+                    "high-risk conflicts."
                 ],
                 rationale=rationale[:500],
             )
@@ -563,7 +567,8 @@ def make_triage_node(
                     "Query internal asset and alert history via sentinel-soc-context MCP",
                 ],
                 investigation_hypotheses=[
-                    "LLM triage unavailable; full deterministic enrichment required to assess alert."
+                    "LLM triage unavailable; full deterministic enrichment required to "
+                    "assess alert."
                 ],
                 rationale="Deterministic fallback triage plan after Fast-LLM unavailability.",
             )
@@ -599,7 +604,9 @@ def make_triage_node(
                 enrichment_steps.append(
                     f"Enrich {len(chosen_ioc_ids)} public IOC(s) via sentinel-threat-intel MCP"
                 )
-            enrichment_steps.append("Gather internal SOC asset and alert history via sentinel-soc-context MCP")
+            enrichment_steps.append(
+                "Gather internal SOC asset and alert history via sentinel-soc-context MCP"
+            )
 
         triage_output = triage_output.model_copy(
             update={
@@ -626,7 +633,7 @@ def make_triage_node(
             allowlist_conflicts=len(allowlist_conflicts),
         )
 
-        update: dict[str, Any] = {
+        update: InvestigationState = {
             "status": "running",
             "allowlist_match": allowlist_match,
             "allowlist_conflicts": allowlist_conflicts,

@@ -37,8 +37,6 @@ from sentinel_ai.domain.schemas.mcp import (
     MCPToolEnvelope,
     SocContextResult,
 )
-from sentinel_ai.mcp_servers.soc_context.server import create_soc_context_server
-from sentinel_ai.mcp_servers.threat_intel.server import create_threat_intel_server
 from sentinel_ai.persistence.bootstrap import (
     DEFAULT_ALLOWLISTS_SEED_PATH,
     DEFAULT_ASSETS_SEED_PATH,
@@ -428,7 +426,9 @@ class MCPSocContextClient:
                 soc_details={},
                 provenance=[],
                 degraded=True,
-                warnings=("No host, user, alert_id, or IOC anchor available for SOC context lookup.",),
+                warnings=(
+                    "No host, user, alert_id, or IOC anchor available for SOC context lookup.",
+                ),
             )
 
         calls = [
@@ -521,6 +521,9 @@ class InvestigationMCPContext:
 
         try:
             if self._transport == "in_process":
+                from sentinel_ai.mcp_servers.soc_context.server import create_soc_context_server
+                from sentinel_ai.mcp_servers.threat_intel.server import create_threat_intel_server
+
                 ti_server = create_threat_intel_server(
                     self._settings,
                     http_transport=self._http_transport,

@@ -19,10 +19,10 @@ _TI_MAX_CONCURRENCY = 5
 
 def make_enrich_threat_intel_node(
     runtime: InvestigationRuntime,
-) -> Callable[[InvestigationState], Awaitable[dict[str, Any]]]:
+) -> Callable[[InvestigationState], Awaitable[InvestigationState]]:
     """Build Stage 2a deterministic parallel Threat Intelligence MCP enrichment node."""
 
-    async def enrich_threat_intel_node(state: InvestigationState) -> dict[str, Any]:
+    async def enrich_threat_intel_node(state: InvestigationState) -> InvestigationState:
         alert = state["canonical_alert"]
         plan = state.get("investigation_plan")
         target_ids = set(plan.target_ioc_ids) if plan and plan.target_ioc_ids else None
@@ -53,7 +53,10 @@ def make_enrich_threat_intel_node(
                         evidence_id="ev_ioc_none",
                         category="threat_intel",
                         source="sentinel-threat-intel",
-                        summary="No public external IOCs were eligible for external threat-intelligence enrichment.",
+                        summary=(
+                            "No public external IOCs were eligible for external "
+                            "threat-intelligence enrichment."
+                        ),
                     )
                 ],
                 "provenance_records": [],
@@ -138,10 +141,10 @@ def make_enrich_threat_intel_node(
 
 def make_enrich_soc_context_node(
     runtime: InvestigationRuntime,
-) -> Callable[[InvestigationState], Awaitable[dict[str, Any]]]:
+) -> Callable[[InvestigationState], Awaitable[InvestigationState]]:
     """Build Stage 2b deterministic SOC Context MCP enrichment node."""
 
-    async def enrich_soc_context_node(state: InvestigationState) -> dict[str, Any]:
+    async def enrich_soc_context_node(state: InvestigationState) -> InvestigationState:
         alert = state["canonical_alert"]
         hostname = alert.host.hostname if alert.host else None
         internal_ip = (
@@ -190,8 +193,9 @@ def make_enrich_soc_context_node(
                 )
             else:
                 asset_text = (
-                    f"No matching asset inventory record found for host "
-                    f"'{ctx.hostname or 'unspecified'}' (default criticality={ctx.asset_criticality})."
+                    "No matching asset inventory record found for host "
+                    f"'{ctx.hostname or 'unspecified'}' "
+                    f"(default criticality={ctx.asset_criticality})."
                 )
             evidence_items.append(
                 EvidenceItem(
@@ -221,7 +225,9 @@ def make_enrich_soc_context_node(
                     evidence_id="ev_soc_history",
                     category="soc_context",
                     source="sentinel-soc-context",
-                    summary=f"Found {len(prior_invs)} historical investigation record(s) in SOC DB.",
+                    summary=(
+                        f"Found {len(prior_invs)} historical investigation record(s) in SOC DB."
+                    ),
                 )
             )
 
@@ -242,7 +248,10 @@ def make_enrich_soc_context_node(
                     evidence_id="ev_soc_unavailable",
                     category="soc_context",
                     source="sentinel-soc-context",
-                    summary="Internal SOC context lookup failed or returned no context; asset criticality and alert history remain unverified.",
+                    summary=(
+                        "Internal SOC context lookup failed or returned no context; "
+                        "asset criticality and alert history remain unverified."
+                    ),
                 )
             )
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
 from uuid import UUID
 
 from sentinel_ai.config.logging import get_logger
@@ -47,12 +46,14 @@ def _unique_preserve(items: list[str]) -> list[str]:
 
 def _scrub_and_optionally_restore(text: str, runtime: InvestigationRuntime) -> str:
     """Permanently scrub any secret pattern; restore internal entities ONLY if protected."""
-    # Permanent secret scrub (never reversible)
+    if not runtime.restore_internal_entities:
+        # Mask BOTH secrets (permanently) and internal hosts/IPs/emails (reversibly)
+        return str(
+            runtime.redactor.redact_text(text, redaction_map=runtime.redaction_map).redacted
+        )
+    # Protected internal report: permanently scrub secrets, restore ONLY reversible internal tags
     scrubbed = str(_SECRET_ONLY_REDACTOR.redact_text(text).redacted)
-    if runtime.restore_internal_entities:
-        # RedactionMap ONLY stores reversible internal hosts/IPs/emails, NEVER secrets
-        scrubbed = runtime.redaction_map.restore(scrubbed)
-    return scrubbed
+    return runtime.redaction_map.restore(scrubbed)
 
 
 def _escape_md_inline(text: str) -> str:
@@ -86,6 +87,25 @@ def _sanitize_report_structures(
     evidence_items = [
         ev.model_copy(update={"summary": _clean(ev.summary)}) for ev in report.evidence_items
     ]
+    provenance = [
+        prov.model_copy(
+            update={
+                "target_ref": _clean(prov.target_ref) if prov.target_ref else None,
+                "error_message": _clean(prov.error_message) if prov.error_message else None,
+                "provider_errors": [_clean(err) for err in prov.provider_errors],
+                "note": _clean(prov.note) if prov.note else None,
+            }
+        )
+        for prov in report.provenance
+    ]
+    soc_context = report.soc_context
+    if soc_context is not None and soc_context.hostname:
+        soc_context = soc_context.model_copy(
+            update={
+                "hostname": _clean(soc_context.hostname),
+                "allowlist_hits": [_clean(hit) for hit in soc_context.allowlist_hits],
+            }
+        )
     remediation = report.remediation_plan
     if remediation is not None:
         remediation = remediation.model_copy(
@@ -130,6 +150,8 @@ def _sanitize_report_structures(
             "observed_evidence": observed,
             "inferred_conclusions": inferred,
             "evidence_items": evidence_items,
+            "provenance": provenance,
+            "soc_context": soc_context,
             "remediation_plan": remediation,
             "limitations": [_clean(x) for x in report.limitations],
             "unresolved_questions": [_clean(x) for x in report.unresolved_questions],
@@ -155,7 +177,8 @@ def _render_markdown_report(
         f"- **Confidence**: `{report.confidence:.2f}`",
         f"- **Verification Status**: `{report.verification_status}`",
         (
-            "- **Entity Display Mode**: `protected_internal` (internal hostnames/IPs restored; secrets permanently redacted)"
+            "- **Entity Display Mode**: `protected_internal` "
+            "(internal hostnames/IPs restored; secrets permanently redacted)"
             if restore_internal_entities
             else "- **Entity Display Mode**: `redacted` (internal entities and secrets masked)"
         ),
@@ -250,7 +273,10 @@ def _render_markdown_report(
                 f"- **Asset ID**: `{soc.asset_id or 'unmatched'}`",
                 f"- **Asset Criticality**: `{soc.asset_criticality}`",
                 f"- **Owner Team**: `{soc.owner_team or 'unknown'}`",
-                f"- **Related Alerts (24h / Total)**: `{soc.recent_alert_count_24h}` / `{len(soc.related_alert_ids)}`",
+                (
+                    f"- **Related Alerts (24h / Total)**: `{soc.recent_alert_count_24h}` / "
+                    f"`{len(soc.related_alert_ids)}`"
+                ),
                 "",
             ]
         )
@@ -264,7 +290,8 @@ def _render_markdown_report(
             ):
                 lines.append(
                     f"- **[P{step.priority}]** {_escape_md_inline(step.action)} "
-                    f"(target: `{_escape_md_inline(step.target)}`, human_approval=`{step.requires_human_approval}`)"
+                    f"(target: `{_escape_md_inline(step.target)}`, "
+                    f"human_approval=`{step.requires_human_approval}`)"
                 )
         if report.remediation_plan.eradication_recovery_steps:
             lines.append("### Eradication & Recovery")
@@ -273,7 +300,8 @@ def _render_markdown_report(
             ):
                 lines.append(
                     f"- **[P{step.priority}]** {_escape_md_inline(step.action)} "
-                    f"(target: `{_escape_md_inline(step.target)}`, human_approval=`{step.requires_human_approval}`)"
+                    f"(target: `{_escape_md_inline(step.target)}`, "
+                    f"human_approval=`{step.requires_human_approval}`)"
                 )
         if report.remediation_plan.sigma_rules:
             lines.append("### Draft Sigma Detection Rules (Validated YAML)")
@@ -285,9 +313,8 @@ def _render_markdown_report(
                 if draft.tuning_notes:
                     lines.append(f"_Tuning notes: {_escape_md_inline(draft.tuning_notes)}_")
         if report.remediation_plan.escalation_notes:
-            lines.append(
-                f"\n**Escalation Notes**: {_escape_md_inline(report.remediation_plan.escalation_notes)}"
-            )
+            esc = _escape_md_inline(report.remediation_plan.escalation_notes)
+            lines.append(f"\n**Escalation Notes**: {esc}")
     else:
         lines.append("- No remediation actions required.")
     lines.append("")
@@ -379,10 +406,10 @@ def _build_standard_limitations(
 
 def make_verify_and_report_node(
     runtime: InvestigationRuntime,
-) -> Callable[[InvestigationState], Awaitable[dict[str, Any]]]:
+) -> Callable[[InvestigationState], Awaitable[InvestigationState]]:
     """Build Stage 5 deterministic Evidence Verification & Final Report node."""
 
-    async def verify_and_report_node(state: InvestigationState) -> dict[str, Any]:
+    async def verify_and_report_node(state: InvestigationState) -> InvestigationState:
         alert = state["canonical_alert"]
         inv_uuid = UUID(state["investigation_id"])
         alert_uuid = UUID(state["alert_id"])
@@ -426,18 +453,27 @@ def make_verify_and_report_node(
                     reasoning=(
                         "Deterministic allowlist match with zero conflicting high-risk indicators."
                         if allowlist_match
-                        else "Validated low-severity benign fast-path triage with zero high-risk indicators."
+                        else (
+                            "Validated low-severity benign fast-path triage with zero "
+                            "high-risk indicators."
+                        )
                     ),
                 )
             ]
             limitations = _unique_preserve(
                 [
-                    "Fast-path closure skipped external Threat Intelligence and SOC Context enrichment.",
+                    (
+                        "Fast-path closure skipped external Threat Intelligence and SOC "
+                        "Context enrichment."
+                    ),
                     *_build_standard_limitations(state, runtime),
                 ]
             )
             unresolved = [
-                "Confirm periodically that the matched allowlist/benign suppression rule remains authorized."
+                (
+                    "Confirm periodically that the matched allowlist/benign suppression "
+                    "rule remains authorized."
+                )
             ]
             report = FinalInvestigationReport(
                 investigation_id=inv_uuid,
@@ -522,8 +558,9 @@ def make_verify_and_report_node(
             if not mapping.evidence_refs:
                 mapping_errors.append(f"{mapping.technique_id}: missing required evidence_refs")
             elif bad_refs:
+                bad_list = ", ".join(sorted(bad_refs))
                 mapping_errors.append(
-                    f"{mapping.technique_id}: ungrounded evidence_refs ({', '.join(sorted(bad_refs))})"
+                    f"{mapping.technique_id}: ungrounded evidence_refs ({bad_list})"
                 )
 
             if mapping_errors:
@@ -534,7 +571,7 @@ def make_verify_and_report_node(
                     mapping.model_copy(update={"tactic": normalize_tactic(mapping.tactic)})
                 )
 
-        # CVE deferral check: no reliable CVE lookup source in Phase 0-2 -> reject any LLM CVE correlations
+        # CVE deferral: no CVE lookup source in Phase 0-2 -> reject LLM CVE correlations
         ungrounded_cve_ids = sorted({c.cve_id for c in analysis.cve_correlations})
 
         # Sigma YAML validation via Phase 0 validate_sigma_rule()
@@ -583,7 +620,12 @@ def make_verify_and_report_node(
         passed = not analysis_failed and not remediation_failed
 
         # Bounded single-retry repair pass with explicit stale-state reset
-        if not passed and retries < MAX_VERIFICATION_RETRIES and runtime.budget_tracker.has_headroom():
+        can_retry = (
+            not passed
+            and retries < MAX_VERIFICATION_RETRIES
+            and runtime.budget_tracker.has_headroom()
+        )
+        if can_retry:
             retry_target = "threat_analysis" if analysis_failed else "remediation"
             logger.warning(
                 "verification_failed",
@@ -609,7 +651,7 @@ def make_verify_and_report_node(
                 ],
             }
 
-        # --- Final pass: strip any remaining unverified items & compile FinalInvestigationReport ---
+        # --- Final pass: strip unverified items & compile FinalInvestigationReport ---
         stripped_items: list[str] = []
         clean_analysis: ThreatAnalysisOutput = analysis
         clean_remediation: RemediationPlanOutput | None = remediation
@@ -704,13 +746,15 @@ def make_verify_and_report_node(
             for q in unresolved_questions
         ):
             unresolved_questions.append(
-                "Re-verify external IOC reputation once live threat-intelligence provider credentials/connectivity are available."
+                "Re-verify external IOC reputation once live threat-intelligence provider "
+                "credentials or connectivity are available."
             )
         if alert.extracted_cves and not any(
             "cve" in q.lower() for q in unresolved_questions
         ):
             unresolved_questions.append(
-                "Assess exploitability and CISA KEV status for alert-referenced CVE(s) once Phase 4 CVE/RAG correlation is enabled."
+                "Assess exploitability and CISA KEV status for alert-referenced CVE(s) "
+                "once Phase 4 CVE/RAG correlation is enabled."
             )
 
         report = FinalInvestigationReport(

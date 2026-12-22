@@ -315,7 +315,7 @@ class InvestigationRunnerService:
                 verdict=persisted.verdict,
                 severity=persisted.severity,
                 llm_calls=persisted.budget_usage.llm_calls,
-                total_tokens=persisted.budget_usage.total_tokens,
+                total_tok_count=persisted.budget_usage.total_tokens,
             )
             return InvestigationRunOutcome(
                 record=persisted,
@@ -328,11 +328,12 @@ class InvestigationRunnerService:
                 exc,
                 (TimeoutError, LLMProviderUnavailableError, LLMBudgetExceededError),
             )
-            error_code = (
-                exc.error_code
-                if isinstance(exc, SentinelError)
-                else ("ERR_INVESTIGATION_TIMEOUT" if isinstance(exc, TimeoutError) else "ERR_ORCHESTRATION_FAILED")
-            )
+            if isinstance(exc, SentinelError):
+                error_code = exc.error_code
+            elif isinstance(exc, TimeoutError):
+                error_code = "ERR_INVESTIGATION_TIMEOUT"
+            else:
+                error_code = "ERR_ORCHESTRATION_FAILED"
             failed_record = record.model_copy(
                 update={
                     "status": "failed_retryable" if is_retryable else "failed",

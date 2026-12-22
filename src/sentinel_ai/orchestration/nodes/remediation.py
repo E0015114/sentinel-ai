@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from sentinel_ai.config.logging import get_logger
 from sentinel_ai.domain.exceptions import LLMBudgetExceededError, LLMProviderUnavailableError
@@ -47,10 +46,10 @@ def _fallback_remediation_plan(state: InvestigationState, reason: str) -> Remedi
 
 def make_remediation_node(
     runtime: InvestigationRuntime,
-) -> Callable[[InvestigationState], Awaitable[dict[str, Any]]]:
+) -> Callable[[InvestigationState], Awaitable[InvestigationState]]:
     """Build Stage 4 Remediation & Sigma Drafting node bound to InvestigationRuntime."""
 
-    async def remediation_node(state: InvestigationState) -> dict[str, Any]:
+    async def remediation_node(state: InvestigationState) -> InvestigationState:
         analysis = state.get("threat_analysis")
         if analysis is None:
             return {
@@ -131,7 +130,7 @@ def make_remediation_node(
             is_repair_pass=is_repair,
         )
 
-        update: dict[str, Any] = {
+        update: InvestigationState = {
             "remediation_plan": plan,
             "sigma_validation_errors": sigma_errors,
             "warnings": warnings,

@@ -7,7 +7,7 @@ import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
+from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -30,7 +30,7 @@ _BASE_RETRY_DELAY_SEC = 0.5
 
 
 @dataclass(frozen=True)
-class StructuredCallResult(Generic[TModel]):
+class StructuredCallResult[TModel: BaseModel]:
     """Outcome of a single structured LLM invocation.
 
     `usage_delta` strictly represents the incremental consumption of THIS call only.
@@ -137,7 +137,7 @@ def _build_default_chat_model(
 
         return ChatOpenAI(
             model=model_name,
-            api_key=settings.openai_api_key.get_secret_value(),
+            api_key=settings.openai_api_key,
             temperature=0.0,
             timeout=timeout,
             max_retries=0,
@@ -152,11 +152,12 @@ def _build_default_chat_model(
         from langchain_anthropic import ChatAnthropic
 
         return ChatAnthropic(
-            model=model_name,
-            api_key=settings.anthropic_api_key.get_secret_value(),
+            model_name=model_name,
+            api_key=settings.anthropic_api_key,
             temperature=0.0,
             timeout=timeout,
             max_retries=0,
+            stop=None,
         )
 
     if provider == "ollama":
@@ -308,8 +309,8 @@ class LLMRouter:
                         model=model_name,
                         used_fallback=is_fallback,
                         attempt=attempt,
-                        prompt_tokens=delta.prompt_tokens,
-                        completion_tokens=delta.completion_tokens,
+                        prompt_tok_count=delta.prompt_tokens,
+                        completion_tok_count=delta.completion_tokens,
                         elapsed_ms=delta.elapsed_ms,
                     )
                     return StructuredCallResult(
@@ -322,7 +323,9 @@ class LLMRouter:
                 except LLMBudgetExceededError:
                     raise
                 except Exception as exc:
-                    err_summary = f"{provider}/{model_name} (attempt {attempt}): {type(exc).__name__}"
+                    err_summary = (
+                        f"{provider}/{model_name} (attempt {attempt}): {type(exc).__name__}"
+                    )
                     errors.append(err_summary)
                     logger.warning(
                         "llm_structured_call_failed",

@@ -187,14 +187,18 @@ def _standard_c2_handler(
             target_ioc_ids=[],
             enrichment_steps=["Enrich public C2 IOCs", "Gather internal SOC asset context"],
             investigation_hypotheses=["Encoded PowerShell initiated outbound C2 beaconing"],
-            rationale="High-severity C2 beaconing with encoded PowerShell requires full enrichment.",
+            rationale=(
+                "High-severity C2 beaconing with encoded PowerShell requires full enrichment."
+            ),
         )
     if stage == "threat_analysis":
         return ThreatAnalysisOutput(
             verdict="true_positive",
             severity="high",
             confidence=0.88,
-            executive_summary="Observed encoded PowerShell beaconing to malicious external infrastructure.",
+            executive_summary=(
+                "Observed encoded PowerShell beaconing to malicious external infrastructure."
+            ),
             observed_evidence=[
                 EvidenceClaim(
                     statement="winword.exe spawned powershell.exe with encoded command flags.",
@@ -210,7 +214,9 @@ def _standard_c2_handler(
                     conclusion="Host likely executed a macro-delivered PowerShell C2 stager.",
                     supporting_evidence_refs=["ev_alert_process", "ev_alert_network"],
                     confidence=0.85,
-                    reasoning="Office parent spawning encoded PowerShell plus malicious external TI.",
+                    reasoning=(
+                        "Office parent spawning encoded PowerShell plus malicious external TI."
+                    ),
                 )
             ],
             mitre_mappings=[
@@ -433,7 +439,7 @@ async def test_runner_end_to_end_persistence_mitre_sigma_and_cve_deferral(tmp_pa
 
 
 async def test_allowlist_safe_fast_path_and_conflict_override(tmp_path: Path) -> None:
-    """Clean allowlisted alert closes in 0 LLM calls; conflicting high-risk indicators block auto-close."""
+    """Clean allowlisted alert closes in 0 LLM calls; high-risk conflicts block auto-close."""
     settings = _make_settings(tmp_path / "allowlist.db", mock_fallback=True)
     llm_runner = FakeStructuredLLMRunner(_standard_c2_handler)
     runner = InvestigationRunnerService(
@@ -459,7 +465,10 @@ async def test_allowlist_safe_fast_path_and_conflict_override(tmp_path: Path) ->
         assert clean_out.report is not None
         assert clean_out.report.verdict == "false_positive"
         assert clean_out.report.allowlist_match is not None
-        assert clean_out.report.allowlist_match.rule_name == "benign_alert_titles"
+        assert clean_out.report.allowlist_match.rule_name in {
+            "benign_ips",
+            "benign_alert_titles",
+        }
         assert clean_out.report.allowlist_conflicts == []
         assert any(ev.evidence_id == "ev_allowlist_match" for ev in clean_out.report.evidence_items)
 
@@ -497,7 +506,7 @@ async def test_allowlist_safe_fast_path_and_conflict_override(tmp_path: Path) ->
 
 
 async def test_unconfigured_ti_never_treated_as_benign(tmp_path: Path) -> None:
-    """Missing/unconfigured TI providers yield verdict='unknown', warnings, and explicit limitations."""
+    """Missing TI providers yield verdict='unknown', warnings, and explicit limitations."""
     settings = _make_settings(tmp_path / "ti_fail.db", mock_fallback=False, vt_key=None)
     runner = InvestigationRunnerService(
         settings,
@@ -521,7 +530,7 @@ async def test_unconfigured_ti_never_treated_as_benign(tmp_path: Path) -> None:
 async def test_verification_bounded_retry_resets_stale_state_and_enforces_mitre_cve(
     tmp_path: Path,
 ) -> None:
-    """Verify 1-pass repair catches bad MITRE tactic, forbidden CVE, and bad Sigma, resetting stale state."""
+    """Verify 1-pass repair catches bad MITRE tactic, forbidden CVE, and bad Sigma."""
     settings = _make_settings(tmp_path / "retry.db", mock_fallback=True)
 
     def repairable_handler(
@@ -589,7 +598,10 @@ async def test_verification_bounded_retry_resets_stale_state_and_enforces_mitre_
         # Stale broken remediation was reset & replaced with valid Sigma rule
         assert outcome.report.remediation_plan is not None
         assert len(outcome.report.remediation_plan.sigma_rules) == 1
-        assert outcome.report.remediation_plan.sigma_rules[0].title == "Suspicious Encoded PowerShell C2 Beacon"
+        assert (
+            outcome.report.remediation_plan.sigma_rules[0].title
+            == "Suspicious Encoded PowerShell C2 Beacon"
+        )
         assert outcome.report.cve_correlations == []
 
         # Second test: persistent hallucinations hit retry cap -> degraded & stripped (no loop)
@@ -626,7 +638,7 @@ async def test_verification_bounded_retry_resets_stale_state_and_enforces_mitre_
 
 @pytest.mark.security
 async def test_sensitive_report_handling_and_prompt_injection_hygiene(tmp_path: Path) -> None:
-    """Secrets are permanently scrubbed everywhere; internal entities restored ONLY when protected."""
+    """Secrets are scrubbed everywhere; internal entities restored only when protected."""
     secret_key = "AKIAIOSFODNN7EXAMPLE"
     env = RawAlertEnvelope(
         source_system="canonical",

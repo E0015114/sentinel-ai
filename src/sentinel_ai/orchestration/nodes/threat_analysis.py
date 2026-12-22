@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from sentinel_ai.config.logging import get_logger
 from sentinel_ai.domain.exceptions import LLMBudgetExceededError, LLMProviderUnavailableError
@@ -26,7 +25,7 @@ def _fallback_severity(state: InvestigationState) -> InvestigationSeverity:
     if soc and soc.asset_criticality == "crown_jewel":
         return "high"
     if alert.source_severity in {"low", "medium", "high", "critical"}:
-        return alert.source_severity  # type: ignore[return-value]
+        return alert.source_severity
     return "medium"
 
 
@@ -79,10 +78,10 @@ def _build_degraded_analysis(
 
 def make_threat_analysis_node(
     runtime: InvestigationRuntime,
-) -> Callable[[InvestigationState], Awaitable[dict[str, Any]]]:
+) -> Callable[[InvestigationState], Awaitable[InvestigationState]]:
     """Build Stage 3 Reasoning-LLM Threat Analysis node bound to InvestigationRuntime."""
 
-    async def threat_analysis_node(state: InvestigationState) -> dict[str, Any]:
+    async def threat_analysis_node(state: InvestigationState) -> InvestigationState:
         verification = state.get("verification_result")
         repair_diff: VerificationDiff | None = (
             verification.diff
@@ -148,7 +147,7 @@ def make_threat_analysis_node(
             is_repair_pass=is_repair,
         )
 
-        update: dict[str, Any] = {
+        update: InvestigationState = {
             "threat_analysis": analysis,
             "warnings": warnings,
         }
