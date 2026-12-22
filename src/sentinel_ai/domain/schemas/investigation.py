@@ -154,12 +154,23 @@ class RetrievedChunk(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    chunk_id: str = Field(min_length=1, max_length=128)
-    collection: Literal["mitre_attack", "vulnerabilities", "playbooks_rules"]
+    chunk_id: str = Field(min_length=1, max_length=160)
+    collection: Literal[
+        "mitre_attack",
+        "vulnerabilities",
+        "playbooks_rules",
+        "incident_knowledge",
+    ]
     external_id: str = Field(min_length=1, max_length=128)
     title: str = Field(min_length=1, max_length=300)
     content: str = Field(min_length=1)
     score: float
+    source: str = Field(default="unknown", min_length=1, max_length=128)
+    document_version: str = Field(default="unknown", min_length=1, max_length=128)
+    content_hash: str | None = Field(default=None, max_length=64)
+    is_synthetic: bool = False
+    dense_score: float | None = None
+    sparse_score: float | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -315,6 +326,7 @@ class FinalInvestigationReport(BaseModel):
     soc_context: SocContextResult | None = None
     mitre_mappings: list[MitreMapping] = Field(default_factory=list)
     cve_correlations: list[CVECorrelation] = Field(default_factory=list)
+    retrieved_knowledge: list[RetrievedChunk] = Field(default_factory=list)
     ioc_enrichments: list[IOCEnrichmentResult] = Field(default_factory=list)
     remediation_plan: RemediationPlanOutput | None = None
     analyst_decision: AnalystDecision | None = None

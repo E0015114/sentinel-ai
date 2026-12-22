@@ -138,3 +138,24 @@ class LLMProviderUnavailableError(SentinelError):
 
     error_code = "ERR_LLM_UNAVAILABLE"
     http_status = 503
+
+
+class KnowledgeStoreError(SentinelError):
+    """Raised when Qdrant RAG storage, manifest validation, or hybrid search fails."""
+
+    error_code = "ERR_KNOWLEDGE_STORE"
+    http_status = 503
+
+
+class KnowledgeStoreLockError(KnowledgeStoreError):
+    """Raised when embedded Qdrant local storage is locked by another process."""
+
+    error_code = "ERR_KNOWLEDGE_STORE_LOCKED"
+    http_status = 503
+
+
+class IngestionError(SentinelError):
+    """Raised when knowledge feed fetching, parsing, or ingestion fails."""
+
+    error_code = "ERR_KNOWLEDGE_INGESTION"
+    http_status = 500

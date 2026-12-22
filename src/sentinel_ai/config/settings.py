@@ -10,11 +10,62 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DeploymentMode = Literal["local_lite", "scale_out"]
 LLMProvider = Literal["gemini", "openai", "anthropic", "ollama"]
+EmbeddingProviderType = Literal["fastembed", "gemini", "openai", "ollama"]
+SparseProviderType = Literal["bm25_cyber", "fastembed_bm25"]
 CacheBackendType = Literal["sqlite", "redis"]
 DispatcherBackendType = Literal["asyncio", "arq"]
 QdrantMode = Literal["embedded", "server"]
 TracingBackend = Literal["none", "otel", "langsmith", "langfuse"]
 RoleType = Literal["siem_ingestor", "soc_analyst", "soc_lead", "admin"]
+
+
+class EmbeddingSpec(BaseModel):
+    """Resolved dense embedding provider, model name, and expected vector dimension."""
+
+    provider: EmbeddingProviderType
+    model_name: str = Field(min_length=1, max_length=255)
+    dimension: int = Field(ge=8, le=8192)
+
+
+EMBEDDING_PROVIDER_DEFAULTS: dict[EmbeddingProviderType, EmbeddingSpec] = {
+    "fastembed": EmbeddingSpec(
+        provider="fastembed",
+        model_name="BAAI/bge-small-en-v1.5",
+        dimension=384,
+    ),
+    "gemini": EmbeddingSpec(
+        provider="gemini",
+        model_name="models/gemini-embedding-001",
+        dimension=3072,
+    ),
+    "openai": EmbeddingSpec(
+        provider="openai",
+        model_name="text-embedding-3-small",
+        dimension=1536,
+    ),
+    "ollama": EmbeddingSpec(
+        provider="ollama",
+        model_name="nomic-embed-text",
+        dimension=768,
+    ),
+}
+
+KNOWN_EMBEDDING_MODEL_DIMENSIONS: dict[tuple[EmbeddingProviderType, str], int] = {
+    ("fastembed", "BAAI/bge-small-en-v1.5"): 384,
+    ("fastembed", "BAAI/bge-base-en-v1.5"): 768,
+    ("fastembed", "BAAI/bge-large-en-v1.5"): 1024,
+    ("fastembed", "sentence-transformers/all-MiniLM-L6-v2"): 384,
+    ("gemini", "models/gemini-embedding-001"): 3072,
+    ("gemini", "gemini-embedding-001"): 3072,
+    ("gemini", "models/text-embedding-004"): 768,
+    ("gemini", "text-embedding-004"): 768,
+    ("openai", "text-embedding-3-small"): 1536,
+    ("openai", "text-embedding-3-large"): 3072,
+    ("openai", "text-embedding-ada-002"): 1536,
+    ("ollama", "nomic-embed-text"): 768,
+    ("ollama", "mxbai-embed-large"): 1024,
+    ("ollama", "all-minilm"): 384,
+}
 
 
 class ApiKeyEntry(BaseModel):
@@ -81,10 +132,16 @@ class Settings(BaseSettings):
     sentinel_redis_url: str | None = None
 
     # --- Qdrant Hybrid RAG ---
+    sentinel_rag_enabled: bool = True
     sentinel_qdrant_mode: QdrantMode = "embedded"
     sentinel_qdrant_path: str = "./data/qdrant"
     sentinel_qdrant_url: str | None = None
-    sentinel_embedding_model: str = "BAAI/bge-small-en-v1.5"
+    sentinel_embedding_provider: EmbeddingProviderType = "fastembed"
+    sentinel_embedding_model: str | None = None
+    sentinel_embedding_dim: int | None = Field(default=None, ge=8, le=8192)
+    sentinel_sparse_provider: SparseProviderType = "bm25_cyber"
+    sentinel_rag_top_k: int = Field(default=5, ge=1, le=20)
+    sentinel_nvd_sync_overlap_minutes: int = Field(default=15, ge=0, le=1440)
 
     # --- MCP Servers ---
     sentinel_threat_intel_mcp_url: str = "http://127.0.0.1:8001/mcp"
@@ -107,6 +164,8 @@ class Settings(BaseSettings):
         "sentinel_fallback_model",
         "sentinel_redis_url",
         "sentinel_qdrant_url",
+        "sentinel_embedding_model",
+        "sentinel_embedding_dim",
         mode="before",
     )
     @classmethod
@@ -147,7 +206,32 @@ class Settings(BaseSettings):
             raise ValueError("SENTINEL_REDIS_URL is required when SENTINEL_DISPATCHER_BACKEND=arq")
         # Validate API keys JSON parses cleanly
         self.get_api_key_registry()
+        # Validate embedding provider/model/dimension resolution
+        self.resolve_embedding_spec()
         return self
+
+    def resolve_embedding_spec(self) -> EmbeddingSpec:
+        """Resolve active dense embedding provider, model name, and expected vector dimension."""
+        provider = self.sentinel_embedding_provider
+        default_spec = EMBEDDING_PROVIDER_DEFAULTS[provider]
+        model_name = (
+            self.sentinel_embedding_model.strip()
+            if self.sentinel_embedding_model is not None
+            else default_spec.model_name
+        )
+        if self.sentinel_embedding_dim is not None:
+            dimension = self.sentinel_embedding_dim
+        else:
+            known_dim = KNOWN_EMBEDDING_MODEL_DIMENSIONS.get((provider, model_name))
+            if known_dim is None:
+                raise ValueError(
+                    f"Unknown embedding dimension for provider='{provider}', "
+                    f"model='{model_name}'. Set SENTINEL_EMBEDDING_DIM explicitly or use "
+                    f"a known model (default: {default_spec.model_name}, "
+                    f"{default_spec.dimension}d)."
+                )
+            dimension = known_dim
+        return EmbeddingSpec(provider=provider, model_name=model_name, dimension=dimension)
 
     def get_internal_domains(self) -> tuple[str, ...]:
         """Return normalized lowercase internal domain suffixes."""

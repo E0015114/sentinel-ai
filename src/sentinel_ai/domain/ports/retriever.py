@@ -8,7 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from sentinel_ai.domain.schemas.investigation import RetrievedChunk
 
-KnowledgeCollection = Literal["mitre_attack", "vulnerabilities", "playbooks_rules"]
+KnowledgeCollection = Literal[
+    "mitre_attack",
+    "vulnerabilities",
+    "playbooks_rules",
+    "incident_knowledge",
+]
 
 
 class MetadataFilter(BaseModel):
@@ -17,10 +22,15 @@ class MetadataFilter(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source: str | None = None
+    document_type: str | None = None
     external_ids: list[str] = Field(default_factory=list)
     tactics: list[str] = Field(default_factory=list)
     platforms: list[str] = Field(default_factory=list)
+    mitre_techniques: list[str] = Field(default_factory=list)
     category: str | None = None
+    severity: str | None = None
+    source_version: str | None = None
+    tags: list[str] = Field(default_factory=list)
     is_kev: bool | None = None
     min_cvss: float | None = Field(default=None, ge=0.0, le=10.0)
 

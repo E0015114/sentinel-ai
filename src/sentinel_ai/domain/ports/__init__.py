@@ -11,7 +11,11 @@ from sentinel_ai.domain.ports.repositories import (
     AuditRepository,
     InvestigationRepository,
 )
-from sentinel_ai.domain.ports.retriever import KnowledgeRetriever, MetadataFilter
+from sentinel_ai.domain.ports.retriever import (
+    KnowledgeCollection,
+    KnowledgeRetriever,
+    MetadataFilter,
+)
 
 __all__ = [
     "AlertRepository",
@@ -22,6 +26,7 @@ __all__ = [
     "AuthProvider",
     "CacheBackend",
     "InvestigationRepository",
+    "KnowledgeCollection",
     "KnowledgeRetriever",
     "MetadataFilter",
     "Role",
